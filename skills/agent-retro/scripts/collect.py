@@ -95,6 +95,8 @@ INTERPRETERS = {"bash", "node", "perl", "python", "python3", "ruby", "sh", "zsh"
 TARGET = re.compile(r"(?:https?://([\w.-]+))|((?:~|/Users/[^/\s'\"]+|/home/[^/\s'\"]+)(?:/[\w.-]+){1,2})|([\w.-]+\.sqlite3?)")
 
 errors = []
+gh_gaps = []  # failed GitHub reads; they leave the PR comments section incomplete without failing the run
+gh_resume = []  # when the run's one rate-limit wait ends
 
 
 def parse_ts(value):
@@ -164,18 +166,18 @@ class Session:
         self.subagents = 0
         self.is_subagent = False
         self.root_path = None
+        self.copied_until = None  # a fork's log starts with its original's records, up to this time
 
     def add(self, ts, kind, text):
-        self.copied_until = None  # a fork's log starts with its original's records, up to this time
         self.events.append((ts, kind, text))
         if ts and (self.start is None or ts < self.start):
             self.start = ts
 
-
-def load_claude(path):
     def copied(self, ts):
         return bool(ts and self.copied_until and ts <= self.copied_until)
 
+
+def load_claude(path):
     parts = path.split(os.sep)
     sid = os.path.basename(path)[:-6]
     session = Session("claude-code", sid, path)
@@ -195,10 +197,10 @@ def load_claude(path):
             continue
         recognized += 1
         ts = parse_ts(record.get("timestamp"))
-        session.cwd = session.cwd or record.get("cwd", "")
-        message = record.get("message") or {}
         if ts and record.get("forkedFrom"):
             session.copied_until = max(ts, session.copied_until or ts)
+        session.cwd = session.cwd or record.get("cwd", "")
+        message = record.get("message") or {}
         content = message.get("content")
         if kind == "user":
             if record.get("isMeta"):
@@ -932,28 +934,36 @@ def hook_denials(tags):
 
 GH_TRANSIENT = re.compile(
     r"operation timed out|i/o timeout|TLS handshake timeout|connection reset by peer|"
-    r"unexpected EOF|temporary failure in name resolution|no such host|HTTP 50[0234]\b",
+    r"error connecting to|connection refused|unexpected EOF|temporary failure in name resolution|no such host|HTTP 50[0234]\b",
     re.I,
 )
 
 
 def gh_json(endpoint, *fields):
     args = ["gh", "api", "-X", "GET", "--paginate", "--slurp", endpoint] + [f for field in fields for f in ("-f", field)]
-    result = None
     for attempt in range(3):
         result = subprocess.run(args, capture_output=True, text=True)
-        if result.returncode == 0:
+        pages = [] if result.returncode else json.loads(result.stdout)
+        if result.returncode:
+            problem = clip(result.stderr)
+        elif any(isinstance(page, dict) and page.get("incomplete_results") for page in pages):
+            problem = "search timed out with incomplete results"
+        else:
             break
-        if attempt < 2 and GH_TRANSIENT.search(result.stderr):
+        if "secondary rate limit" in result.stderr:
+            # GitHub asks for a minute's wait. All calls share one wait, or every remaining PR would add its own.
+            if not gh_resume:
+                gh_resume.append(time.monotonic() + 60)
+            wait = gh_resume[0] - time.monotonic()
+            if attempt == 2 or wait <= 0:
+                gh_gaps.append(f"gh api {endpoint}: {problem}")
+                break
+            time.sleep(wait)
+        elif attempt < 2 and (not result.returncode or GH_TRANSIENT.search(result.stderr)):
             time.sleep(2 * (attempt + 1))
-            continue
-        break
-    if result.returncode:
-        errors.append(f"gh api {endpoint}: {clip(result.stderr)}")
-        return []
-    pages = json.loads(result.stdout)
-    if any(isinstance(page, dict) and page.get("incomplete_results") for page in pages):
-        errors.append(f"gh api {endpoint}: search timed out with incomplete results")
+        else:
+            gh_gaps.append(f"gh api {endpoint}: {problem}")
+            break
     return [item for page in pages for item in (page.get("items", []) if isinstance(page, dict) else page)]
 
 
@@ -1239,7 +1249,8 @@ def run_report(args):
     if isinstance(rows, str):
         print(f"\n## PR comments skipped: {rows}")
     else:
-        print("\n## PR comments and reviews on PRs you took part in under these owners (repeats folded)\npr\ttime\tauthor\twhere\texcerpt")
+        gap = " INCOMPLETE, some GitHub reads failed" if gh_gaps else ""
+        print(f"\n## PR comments and reviews on PRs you took part in under these owners (repeats folded){gap}\npr\ttime\tauthor\twhere\texcerpt")
         # Bots post the same status text on every PR; print it once with a count of the other PRs.
         groups = collections.defaultdict(list)
         for row in rows:
@@ -1372,6 +1383,8 @@ def main():
         run_report(args)
     else:
         parser.error("pass --since, --context, or --grep")
+    for gap in gh_gaps:
+        print(f"warning: {gap}", file=sys.stderr)
     for error in errors:
         print(f"error: {error}", file=sys.stderr)
     sys.exit(2 if errors else 0)
