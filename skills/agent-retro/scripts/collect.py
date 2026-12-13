@@ -166,12 +166,16 @@ class Session:
         self.root_path = None
 
     def add(self, ts, kind, text):
+        self.copied_until = None  # a fork's log starts with its original's records, up to this time
         self.events.append((ts, kind, text))
         if ts and (self.start is None or ts < self.start):
             self.start = ts
 
 
 def load_claude(path):
+    def copied(self, ts):
+        return bool(ts and self.copied_until and ts <= self.copied_until)
+
     parts = path.split(os.sep)
     sid = os.path.basename(path)[:-6]
     session = Session("claude-code", sid, path)
@@ -193,6 +197,8 @@ def load_claude(path):
         ts = parse_ts(record.get("timestamp"))
         session.cwd = session.cwd or record.get("cwd", "")
         message = record.get("message") or {}
+        if ts and record.get("forkedFrom"):
+            session.copied_until = max(ts, session.copied_until or ts)
         content = message.get("content")
         if kind == "user":
             if record.get("isMeta"):
@@ -919,7 +925,7 @@ def hook_denials(tags):
     for s in fold(sessions, codex_index() if "codex" in found else {}):
         for ts, kind, text in s.events:
             match = HOOK_ERROR.match(text) if kind == "result-error" and ts and ts >= since else None
-            if match and match.group(1) in counts:
+            if match and match.group(1) in counts and not s.copied(ts):
                 counts[match.group(1)][s.id[:8]] += 1
     return counts
 
@@ -1180,9 +1186,9 @@ def collect_sessions(since, until):
     mark_t3_retro_children(sessions)
     sessions = [s for s in sessions if not one_shot(s)]
     for s in sessions:
-        s.events = [e for e in s.events if inside(e[0])]
-        s.commands = [c for c in s.commands if inside(c[0])]
-        s.tokens = [t for t in s.tokens if inside(t[0])]
+        s.events = [e for e in s.events if inside(e[0]) and not s.copied(e[0])]
+        s.commands = [c for c in s.commands if inside(c[0]) and not s.copied(c[0])]
+        s.tokens = [t for t in s.tokens if inside(t[0]) and not s.copied(t[0])]
         s.start = min((e[0] for e in s.events if e[0]), default=None)
     sessions = [s for s in sessions if s.events]
     fallback = since or dt.datetime.max.replace(tzinfo=dt.timezone.utc)
