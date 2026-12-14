@@ -7,6 +7,8 @@ description: Remove AI-generated code slop from a diff
 
 Remove AI-generated slop introduced in the change. Use the caller's diff, or otherwise the diff against the base branch, including staged, unstaged, and untracked files. Finish when you have removed each focus-area instance in the change or kept it because a guardrail requires it.
 
+Before rewriting code, ask what can be deleted while preserving the required behavior.
+
 ## Focus areas
 
 - Defensive checks, try/catch blocks, or fallback defaults that are abnormal for trusted code paths or hide failures

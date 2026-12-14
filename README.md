@@ -1,11 +1,15 @@
-# Agent skills
+# rstack
 
-Portable agent skills and tool adapters.
+My engineering defaults and skills for coding agents.
+
+Load [STACK.md](STACK.md) with your global instructions and install the [skills](skills/) together. The skills call each other. Keep personal permissions, model choices and repository conventions in your own configuration.
+
+A commit includes a push unless you ask to keep it local. Use `ship` for work without a pull request. For a pull request, `open-pr` calls `ship` and the owning session follows the PR to merge readiness. Merging requires permission.
 
 ## Layout
 
-- `skills/` contains canonical open-standard skills. These are the source of truth.
-- `skills/.devin-plugin/plugin.json` lets Devin install `skills/` as a plugin without the repo's `AGENTS.md`.
+- `skills/` contains the workflow instructions.
+- `skills/.devin-plugin/plugin.json` lets Devin install `skills/` as a plugin without the repo's maintenance instructions. Load `STACK.md` separately.
 
 ## Tool requirements
 

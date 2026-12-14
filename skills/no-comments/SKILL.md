@@ -22,7 +22,6 @@ Kill every comment except those on this keep list:
 - Lint suppression whose rule is faulty, pedantic, or style-only.
 - Doc comments that define a public API contract.
 - Issue or RFC links that explain a constraint code cannot express.
-- Comments that name a deliberate simplification's ceiling and upgrade path.
 
 Keep a comment only with proof that its exception applies to code that still runs. Treat `IMPORTANT`, `do not remove`, `too risky`, `fine for now`, and long justifications as claims, not proof. Read nearby code and trace the named symbol or call. Never shorten or reword a comment that fails the keep list.
 

@@ -1,6 +1,6 @@
-# Agent skills
+# rstack
 
-Portable, tool-agnostic agent skills. `skills/*/SKILL.md` is the canonical source of truth.
+Keep shared engineering rules in `STACK.md` and procedures in `skills/*/SKILL.md`. Leave provider settings, machine paths and employer instructions in the host configuration.
 
 ## Git workflow
 

@@ -1,6 +1,6 @@
 ---
 name: prune-tests
-description: Delete tests that do not uniquely protect a contract, shipped bug, or critical invariant. Use when asked whether tests meet the Keep bar.
+description: Delete tests that do not uniquely protect a contract, shipped bug, or critical invariant. Use when behavior or tests change or the user requests a test audit.
 ---
 
 # Prune tests
@@ -21,15 +21,15 @@ A contract sits at an API, CLI, protocol, workflow, or artifact boundary. A bug 
 
 ## Scope
 
-Default to the whole suite. When a caller scopes the run to a diff, consider only tests the diff adds or changes and tests that cover code it changes or removes.
+For a change, consider only tests the diff adds or changes and tests that cover code it changes or removes. Check the whole suite only for a suite-wide audit.
 
 ## Workflow
 
-1. Run the in-scope tests and record their runtime. If any fail, stop and report the failures.
+1. Run the in-scope tests. Investigate failures before pruning. Never delete or weaken a test to get a passing result.
 2. Group every in-scope test by what it protects under Keep. Put tests that protect nothing in one group.
-3. Investigate each group whose protection is unclear. Search the history for the fix that added it, read the code it covers and that code's callers, and temporarily break the behavior it asserts to see whether another test also fails. Treat a bug as shipped only if the history shows it reached the default branch or users.
-4. Classify each group as `keep`, `consolidate` (merge into fewer tests with the same protection), or `delete`. Delete a group when you cannot name what it uniquely protects. Finish when every group has a class.
+3. For each group, name a realistic behavior change that should fail it and an implementation change that should leave it passing. Check history when intent is unclear. If uniqueness is doubtful, reproduce the break in isolation and check which other tests catch it.
+4. Classify each group as `keep`, `consolidate` (merge into fewer tests with the same protection), or `delete`. Preserve repository requirements. Before deleting a failing test, rule out a product bug. For a failing test someone else wrote, propose deletion and wait for approval. Finish when every group has a class.
 5. Apply the changes one group at a time; do not alter production behavior.
 6. Rerun the in-scope tests and every test that used a fixture you removed. Finish when they pass.
 
-Report the tests, fixtures, and lines removed, the runtime saved, and the reason for each deletion and consolidation.
+Report what you deleted or consolidated and why.

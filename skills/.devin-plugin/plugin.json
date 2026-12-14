@@ -1,6 +1,6 @@
 {
-  "name": "agent-skills",
-  "description": "Portable agent skills",
+  "name": "rstack",
+  "description": "rstack skills",
   "skills": [
     "agent-retro",
     "babysit-pr",
