@@ -29,7 +29,7 @@ Reproduce bugs before fixing them when practical. Use the cheapest check that ex
 
 Investigate failures, including intermittent and pre-existing ones. Fix them in scope or report what you found. Never weaken a check to get a passing result.
 
-Discard scratch checks unless one uniquely protects a contract, a shipped bug that could recur, or a critical invariant. A bug shipped if it reached the default branch or users. Promote a qualifying check instead of writing a second test. Prefer one deterministic example through the public interface. Mock only at system boundaries. For a regression, show that the test fails without the fix. Honor required repository tests.
+Discard scratch checks unless one uniquely protects a contract, a shipped bug that could recur, or a critical invariant. A bug shipped if it reached the default branch or users. Promote a qualifying check instead of writing a second test. Prefer deterministic integration, contract, golden, property, fuzz or differential tests through public interfaces over per-branch unit tests. Mock only at system boundaries. For a regression, show that the test fails without the fix. Honor required repository tests.
 
 When behavior or tests change, use `prune-tests` on the affected code. Before repairing a flaky test or one your change did not break, establish whether it protects real behavior. Rule out a product defect before deleting it. Propose deletion if someone else wrote it.
 

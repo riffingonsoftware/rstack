@@ -21,7 +21,7 @@ Produce one short, high-signal canonical `AGENTS.md`.
 
 - Most tests are debt. Keep or add one only if it would catch a realistic break that nothing else catches: a shipped bug that could recur, a contract another repo, service, or user relies on, or a critical invariant (security, permissions, compatibility, concurrency, migrations, protocols, data loss). A bug shipped if it reached the default branch or users. Cover each invariant with the fewest tests needed to enforce it, not one per branch.
 - Verify every change with the cheapest check that shows it works: a run, a scratch script, a manual check. For a bug, reproduce it before fixing it when practical.
-- Throw most of those checks away. When one meets the bar above, promote it instead of writing a new test: one deterministic scenario through the public interface, added to an existing test where one fits. A promoted regression check must still fail without the fix.
+- Throw most of those checks away. When one meets the bar above, promote it instead of writing a new test: prefer deterministic integration, contract, golden, property, fuzz, or differential tests through public interfaces over per-branch unit tests, added to an existing test where one fits. A promoted regression check must still fail without the fix.
 - Never test private helpers, framework or type guarantees, equivalent cases, or the code restated as assertions. Mock only at system boundaries.
 - When you change behavior or touch tests, delete the ones below the bar and say why. Check history when intent is unclear.
 - Never delete or weaken a failing test to get your change through. Find out why it fails.
