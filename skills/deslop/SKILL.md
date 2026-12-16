@@ -22,5 +22,4 @@ Before rewriting code, ask what can be deleted while preserving the required beh
 - Keep behavior unchanged unless fixing a clear bug.
 - Remove a guard only when it is provably redundant or removing it fixes a bug. Keep validation at trust boundaries and error handling that prevents data loss.
 - Prefer minimal, focused edits over broad rewrites.
-- Run the project's type check and tests after editing.
 - Keep the final summary concise (1-3 sentences).
