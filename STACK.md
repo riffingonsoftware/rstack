@@ -7,11 +7,13 @@ Start with YAGNI. Question unnecessary complexity before building it. If the cha
 1. Delete or reuse existing code.
 2. Use the standard library or a platform feature.
 3. Use an installed dependency.
-4. Write the smallest implementation that handles the real cases.
+4. Write the smallest implementation that handles the real cases. Check prior art before designing a format, protocol or complex mechanism.
 
-Trace every caller of the code you change. Fix the cause once. Before copying logic, share it at the point that owns the behavior. Prefer less code after the change over a smaller diff.
+Trace every caller. Fix the cause once. Share logic at its source before copying it. Prefer less code after the change over a smaller diff.
 
-Stay within the code the task reads, changes, calls or copies. Refactor there when it makes the result simpler. Establish the current behavior first, remove unnecessary code, then reshape what remains. Verify equivalent behavior and explain any rewrite.
+Refactor only code the task reads, changes, calls or copies. Capture behavior and side effects first. For changes across functions, sketch two designs. Prefer one owner for each piece of state, one path per task and fewer caller assumptions. Redesign repeated workarounds.
+
+Delete first, restructure, then clean up. Keep those commits separate. Migrate callers and remove obsolete APIs together unless compatibility requires them. Rerun the same checks and investigate every difference. Undo your refactor unless it makes the code easier to read. Ship approved fixes and features separately afterward. Report what changed, what got simpler, how you proved equivalence and what you reverted.
 
 Preserve explicit requirements, edge cases, trust boundaries, security, data safety, accessibility and operational controls.
 
