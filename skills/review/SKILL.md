@@ -23,7 +23,7 @@ Read and run everything in a snapshot of the target's head, never in the user's 
 4. Rerun each reproduction and recheck each trace. Keep only findings whose output or trace still proves the defect. Merge findings that share a root cause.
 5. Record the head SHA. Before reporting, rerun `create` and compare the new snapshot with the one you reviewed: the head SHA and, for uncommitted changes, every file `git ls-files -co --exclude-standard` lists in either. If anything changed, review the new snapshot.
 
-Delete every snapshot with `uv run --no-project --no-cache scripts/snapshot.py remove <path>` before you return, including when you stop early.
+Before you return, even if you stop early, run `uv run --no-project --no-cache scripts/snapshot.py remove <path>` for each snapshot you created in this review. Use only the exact `repo:` paths your `create` calls printed. Never use globs. If cleanup fails, report the path and error.
 
 ## Report
 
