@@ -1,34 +1,8 @@
 # rstack
 
-My engineering defaults and skills for coding agents.
-
-Load [STACK.md](STACK.md) with your global instructions and install the [skills](skills/) together. The skills call each other. Keep personal permissions, model choices and repository conventions in your own configuration.
-
-A commit includes a push unless you ask to keep it local. Use `ship` for work without a pull request. For a pull request, `open-pr` calls `ship` and the owning session follows the PR to merge readiness. Merging requires permission.
-
-## Layout
-
-- `skills/` contains the workflow instructions.
-- `skills/.devin-plugin/plugin.json` lets Devin install `skills/` as a plugin without the repo's maintenance instructions. Load `STACK.md` separately.
-
-## Tool requirements
-
-- Gemini CLI should be configured to load `AGENTS.md` as a project context file.
-- The official Gemini CLI `context.fileName` setting accepts a string or an array. To prefer `AGENTS.md` while retaining existing `GEMINI.md` support, use:
-
-```json
-{
-  "context": {
-    "fileName": ["AGENTS.md", "GEMINI.md"]
-  }
-}
-```
-
-- Skills that ship scripts, such as `agent-retro`, run them with [uv](https://docs.astral.sh/uv/), which downloads Python if none is installed.
+Load [STACK.md](STACK.md) globally. Install [skills/](skills/) together, including scripts and notices. For Devin use that directory as the plugin root and load STACK.md separately. Install uv for scripted skills. In Gemini set `context.fileName` to `["AGENTS.md", "GEMINI.md"]`.
 
 ## Credits
-
-Nine skills are adapted from MIT-licensed upstreams. Each keeps the upstream copyright and permission notice in its own `LICENSE` file, so the notice travels with the skill.
 
 - `agent-retro` is inspired by and includes portions of Matt Pocock's [`retro` skill](https://github.com/mattpocock/skills/tree/49dd158d1076134a641b33efb035946536778336/skills/engineering/retro), © 2026 Matt Pocock.
 - `create-verification-skill` is adapted from pstack's [`create-verification-skill` skill](https://github.com/cursor/plugins/tree/c49b37a2c0e7bede60a71ad7322e3f12c337a3da/pstack/skills/create-verification-skill), © 2026 Lauren Tan.

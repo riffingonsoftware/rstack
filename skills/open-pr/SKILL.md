@@ -3,29 +3,21 @@ name: open-pr
 description: Prepare a pull request, open it ready for review and watch it to merge readiness.
 ---
 
-# Open a PR
+Follow repo workflow, tooling, conventions and templates. Check base, remote, status, untracked files, ancestry and full diff. Reuse a focused worktree or isolate. Stop for unclear scope, mixed work, conflicts, sensitive data, missing permission or unsafe history. Preserve user work.
 
-Follow repository instructions for branches, tooling, commit conventions and PR templates. Check the base, remote, status, untracked files, ancestry and full proposed diff. Use the current worktree when it contains only the intended change. Otherwise prefer an isolated worktree. Stop on ambiguous scope, mixed work, conflicts, sensitive data, missing permissions or unsafe history changes. Never discard user work.
+Plan small ordered commits that land independently. Amend only the just-made unshared commit for a related fix. Ask before rewriting published history or force-pushing. Branch independent work from base. Use configured stacking tools for dependencies. Rebase on latest base before substantial stack work.
 
-Plan small, ordered, independently landable commits. Amend only a just-made unshared commit when the fix belongs in it. Ask before rewriting shared history or force-pushing. Use the configured stacking tool for dependent PRs. Branch independent work from the base. Rebase on the latest base before substantial stack work.
+Run `deslop` on commits that missed it and `no-comments` on the full PR diff before review. Verify and obtain required independent review. Repeat affected checks and review after cleanup changes code. Use `ship` for commits and pushes.
 
-Run `deslop` on any previously committed changes that skipped it. Use `no-comments` on the complete PR diff before review. Verify and independently review the final change as required. Use `ship` for scoped commits and pushes. If cleanup changes the reviewed code, repeat affected verification and review before publication.
+Write a short imperative `type(scope): subject` title with required keys and useful symbols. Keep the body under 40 lines. Use these H2s in order, omitting empty sections except Verification:
 
-## Write the PR
+1. Why. Goal and concrete failure if any.
+2. What changed. How it works.
+3. Scope. Likely misunderstandings.
+4. Tradeoffs. Relevant rejected alternatives.
+5. Blast Radius. What could break and for whom.
+6. Verification. Actual checks, realism, results and gaps.
 
-Use a short imperative `type(scope): subject` title. Name a real symbol when useful. Preserve required issue keys. Write a one-minute briefing under 40 lines. Use these level-two headings in order. Drop empty sections. Always include Verification.
+Apply `unslop` to both. Attach visuals that prove claims.
 
-1. Why. State the goal and a concrete failing case when one exists.
-2. What changed. Explain how the change solves the problem.
-3. Scope. Name boundaries a reviewer could misunderstand.
-4. Tradeoffs. Explain rejected alternatives a reviewer would ask about.
-5. Blast Radius. Identify what could break and who would notice.
-6. Verification. State what you ran, how closely it exercised the real path and what happened. Name any checks you could not run.
-
-Apply `unslop` to the title and description. Attach visual evidence when it proves a claim.
-
-## Open and watch
-
-Use the configured PR author and tool. Open each PR ready for review with `draft: false`. Check the actual PR, correct draft status and confirm its head matches the pushed commit. On GitHub, run `gh pr view <number>` before reporting status.
-
-A subagent returns the URL, head SHA, checks and reviews to the parent. The parent owns monitoring for every PR its subagents open. For one PR, the owner starts `babysit-pr` immediately. For a stack, open every PR first, then watch each. Report each URL and current status. Finish at merge readiness or a reported blocker. Opening a PR never authorizes merging.
+Use configured author and tool with `draft: false`. Check the live PR, correct draft status and match head to push. On GitHub run `gh pr view <number>` before reporting. Subagents return URL, head SHA, checks and reviews to the parent. The parent owns monitoring for every PR its subagents open. The owner starts `babysit-pr` immediately for one PR or on every layer once the stack is open. Report each URL and status through readiness or blocker. Opening never authorizes merging.

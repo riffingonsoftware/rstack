@@ -3,23 +3,11 @@ name: deslop
 description: Remove AI-generated code slop from a diff
 ---
 
-# Remove AI code slop
+Inspect the caller's diff or all changes against base including staged, unstaged and untracked files. Try deletion first. Remove each introduced instance below unless protected:
 
-Remove AI-generated slop introduced in the change. Use the caller's diff, or otherwise the diff against the base branch, including staged, unstaged, and untracked files. Finish when you have removed each focus-area instance in the change or kept it because a guardrail requires it.
+- Abnormal defenses on trusted paths, hidden failures, unnecessary catches and fallbacks.
+- Type escapes including any, double casts and suppressions.
+- Nesting replaceable by early returns.
+- One-implementation interfaces, unused options, constant parameters, forwarding wrappers and duplicate names.
 
-Before rewriting code, ask what can be deleted while preserving the required behavior.
-
-## Focus areas
-
-- Defensive checks, try/catch blocks, or fallback defaults that are abnormal for trusted code paths or hide failures
-- Casts to `any` (or similar language-specific overly broad type) used only to bypass type issues, and subtler dodges that do the same (`as unknown as T`, suppression comments)
-- Deeply nested code that should be simplified with early returns
-- Speculative generality: an interface with one implementation, an option nobody sets, a parameter always passed the same value, a wrapper that only forwards
-- A second name for something the codebase already names
-
-## Guardrails
-
-- Keep behavior unchanged unless fixing a clear bug.
-- Remove a guard only when it is provably redundant or removing it fixes a bug. Keep validation at trust boundaries and error handling that prevents data loss.
-- Prefer minimal, focused edits over broad rewrites.
-- Keep the final summary concise (1-3 sentences).
+Keep edits focused. Preserve behavior except clear bug fixes. Delete guards only for proven redundancy or bugs. Keep trust-boundary validation and data-loss protection. Summarize in one to three sentences.
