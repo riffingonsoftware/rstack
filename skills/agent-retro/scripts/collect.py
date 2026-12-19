@@ -250,30 +250,6 @@ def load_claude(path):
     return session
 
 
-CODEX_CMD = re.compile(r"\bcmd\s*:\s*(\"(?:[^\"\\]|\\.)*\"|`(?:[^`\\]|\\.)*`)")
-
-
-def codex_commands(raw):
-    commands = []
-    try:
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            cmd = data.get("cmd") or data.get("command")
-            if isinstance(cmd, list):
-                cmd = " ".join(cmd)
-            if isinstance(cmd, str):
-                return [cmd]
-    except (json.JSONDecodeError, TypeError):
-        pass
-    for match in CODEX_CMD.finditer(raw or ""):
-        literal = match.group(1)
-        try:
-            commands.append(json.loads(literal) if literal.startswith('"') else literal[1:-1])
-        except json.JSONDecodeError:
-            commands.append(literal[1:-1])
-    return commands
-
-
 def failures(value):
     if isinstance(value, dict):
         code = value.get("exit_code")
@@ -342,11 +318,22 @@ def load_codex(path):
             recognized += 1
             raw = payload.get("arguments") if ptype == "function_call" else payload.get("input")
             raw = raw if isinstance(raw, str) else json.dumps(raw)
-            session.commands.extend((ts, c) for c in codex_commands(raw))
             session.add(ts, "call", f"{payload.get('name', '')} {raw}")
         elif rtype == "response_item" and ptype in ("function_call_output", "custom_tool_call_output"):
             recognized += 1
             session.add(ts, *codex_result(payload.get("output")))
+        elif rtype == "event_msg" and ptype == "item_completed":
+            item = payload.get("item") or {}
+            if item.get("type") != "CommandExecution" or item.get("status") == "declined":
+                continue
+            recognized += 1
+            argv = item.get("command")
+            if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+                continue
+            if len(argv) == 3 and os.path.basename(argv[0]) in ("bash", "sh", "zsh") and argv[1] in ("-lc", "-c"):
+                session.commands.append((ts, argv[2]))
+            else:
+                session.commands.append((ts, shlex.join(argv)))
         elif rtype == "event_msg" and ptype == "token_count":
             info = payload.get("info") or {}
             tot = (info.get("total_token_usage") or {}).get("total_tokens")
