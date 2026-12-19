@@ -34,12 +34,12 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from pathlib import Path
 
 HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude", "projects")
 CODEX = os.path.join(HOME, ".codex", "sessions")
 CODEX_AUTOMATIONS = os.path.join(HOME, ".codex", "automations")
-CODEX_MEMORIES = os.path.join(HOME, ".codex", "memories")
 CURSOR = os.path.join(HOME, ".cursor", "projects")
 LAUNCH_AGENTS = os.path.join(HOME, "Library", "LaunchAgents")
 
@@ -842,23 +842,77 @@ def tilde(path):
     return path
 
 
+def claude_memory_directory():
+    path = os.path.join(HOME, ".claude", "settings.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            settings = json.load(f)
+        folder = settings.get("autoMemoryDirectory") if isinstance(settings, dict) else None
+        if isinstance(folder, str) and (folder.startswith("~/") or os.path.isabs(folder)):
+            if "\0" in folder:
+                raise ValueError("invalid autoMemoryDirectory")
+            return os.path.realpath(os.path.expanduser(folder))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        errors.append(f"{path}: {exc}")
+        return None
+    return None
+
+
 def memories():
-    """Rows of (harness, modified, sessions, path, description); sessions counts the logs of the Claude projects that load a memory."""
+    """Rows of (harness, modified, sessions, path, description)."""
     rows = []
+    codex_roots = {os.path.realpath(os.path.join(HOME, ".codex", name)) for name in ("memories", "memories_v2")}
+    codex_roots = {root for root in codex_roots if os.path.isdir(root)}
+
+    def add(harness, path, sessions=""):
+        try:
+            if not os.path.isfile(path):
+                return
+            # Keep raw Codex inputs out even through aliases on case-insensitive filesystems.
+            target = os.path.realpath(path)
+            if harness == "claude-code":
+                if any(parent.samefile(root) for root in codex_roots for parent in Path(target).parents):
+                    return
+            elif target != path:
+                return
+            modified = local(dt.datetime.fromtimestamp(os.path.getmtime(path), dt.timezone.utc))
+            rows.append((harness, modified, sessions, tilde(path), description(path)))
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+
     # Several project folders can link their memory folder to one shared folder; list its files once.
-    shared = collections.Counter()
-    for folder in glob.glob(os.path.join(CLAUDE, "*", "memory")):
-        shared[os.path.realpath(folder)] += len(glob.glob(os.path.join(os.path.dirname(folder), "*.jsonl")))
-    for folder, sessions in shared.items():
-        rows.extend(("claude-code", p, str(sessions)) for p in glob.glob(os.path.join(folder, "*.md")) if os.path.basename(p) != "MEMORY.md")
-    # Codex generates these from its sessions; the rest of ~/.codex/memories is that pipeline's input.
-    for path in [os.path.join(CODEX_MEMORIES, "memory_summary.md")] + glob.glob(os.path.join(CODEX_MEMORIES, "skills", "*", "SKILL.md")):
-        if os.path.exists(path):
-            rows.append(("codex", path, ""))
-    return sorted(
-        ((h, local(dt.datetime.fromtimestamp(os.path.getmtime(p), dt.timezone.utc)), n, tilde(p), description(p)) for h, p, n in rows),
-        key=lambda row: (row[0], row[3]),
-    )
+    shared = {}
+    custom = claude_memory_directory()
+    projects = os.path.join(glob.escape(CLAUDE), "*")
+    folders = glob.glob(os.path.join(projects, "memory"))
+    if custom:
+        folders.append(custom)
+    for folder in folders:
+        try:
+            info = os.stat(folder)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(f"{folder}: {exc}")
+            continue
+        key = info.st_dev, info.st_ino
+        if custom:
+            sessions = len(glob.glob(os.path.join(projects, "*.jsonl"))) if folder == custom else 0
+        else:
+            logs = os.path.join(glob.escape(os.path.dirname(folder)), "*.jsonl")
+            sessions = shared.get(key, (None, 0))[1] + len(glob.glob(logs))
+        shared[key] = os.path.realpath(folder), sessions
+    for folder, sessions in shared.values():
+        for path in Path(folder).glob("*.md"):
+            if path.name != "MEMORY.md" and not path.name.startswith("."):
+                add("claude-code", str(path), str(sessions))
+    for root in codex_roots:
+        skills = glob.glob(os.path.join(glob.escape(root), "skills", "*", "SKILL.md"))
+        for path in [os.path.join(root, "memory_summary.md"), *skills]:
+            add("codex", path)
+    return sorted(rows, key=lambda row: (row[0], row[3]))
 
 
 def remove_when(repos):
