@@ -1,0 +1,139 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parent / "skills/review/scripts/snapshot.py"
+
+
+@unittest.skipUnless(os.name == "posix", "uses POSIX permissions and shell stubs")
+class Snapshot(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.source = self.root / "checkout"
+        self.source.mkdir()
+        self.env = dict(HOME=str(self.root), TMPDIR=str(self.root), GIT_CONFIG_NOSYSTEM="1",
+                        PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+        self.mise = self.root / "mise"
+        self.mise.write_text("#!/bin/sh\nexit 1\n")
+        self.mise.chmod(0o700)
+        self.git("init", "-q")
+        for name in ("local.cfg", "file"):
+            (self.source / name).write_text("tracked")
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.source, env=self.env, check=True)
+
+    def snapshot(self, *args, success=True):
+        result = subprocess.run([sys.executable, "-I", "-S", SCRIPT, *args], cwd=self.root,
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode == 0, success, result)
+        return result
+
+    def create(self):
+        result = self.snapshot("create", self.source)
+        repo = Path(result.stdout.splitlines()[0][6:])
+        self.addCleanup(self.snapshot, "remove", repo)
+        return repo
+
+    def test_inherited_index(self):
+        (self.source / "file").write_text("second")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qam", "update")
+        index = self.source / ".git/index"
+        before = index.read_bytes()
+        self.env["GIT_INDEX_FILE"] = str(index)
+        result = self.snapshot("create", self.source, "--rev", "HEAD^")
+        self.addCleanup(self.snapshot, "remove", result.stdout.splitlines()[0][6:])
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_ignored_replacement(self):
+        self.git("rm", "--cached", "-q", "local.cfg")
+        (self.source / ".gitignore").write_text("local.cfg\n")
+        (self.source / "local.cfg").write_text("private")
+        self.assertFalse((self.create() / "local.cfg").exists())
+
+    def test_nested_worktree(self):
+        self.git("worktree", "add", "-q", "--detach", "nested", "HEAD")
+        nested = self.source / "nested"
+        (nested / ".gitignore").write_text("ignored\n")
+        (nested / "ignored").touch()
+        result = self.snapshot("create", self.source)
+        repo = Path(result.stdout.splitlines()[0][6:])
+        self.addCleanup(self.snapshot, "remove", repo)
+        self.assertFalse((repo / "nested").exists())
+        self.assertIn("nested", result.stderr)
+
+    def test_overlapping_nested_worktree(self):
+        self.git("worktree", "add", "-q", "--detach", "nested", "HEAD")
+        nested = self.source / "nested"
+        self.git("update-index", "--add", "--cacheinfo", "100644",
+                 subprocess.check_output(["git", "rev-parse", "HEAD:file"], cwd=self.source, env=self.env,
+                                         text=True).strip(), "nested/file")
+        (self.source / ".git/info/exclude").write_text("/private\n")
+        (nested / "private").touch()
+        self.git("-C", "nested", "check-ignore", "-q", "private")
+        repo = self.create()
+        self.assertFalse((repo / "nested/private").exists())
+        self.assertEqual((repo / "nested/file").read_text(), "tracked")
+
+    def test_external_hardlink(self):
+        outside = self.root / "cache"
+        outside.touch(mode=0o444)
+        repo = Path(self.snapshot("create", self.source).stdout.splitlines()[0][6:])
+        os.link(outside, repo / "cache")
+        self.snapshot("remove", repo)
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o444)
+
+    def test_case_rename(self):
+        self.git("mv", "file", "FILE")
+        names = os.listdir(self.create())
+        self.assertIn("FILE", names)
+        self.assertNotIn("file", names)
+
+    def test_case_rename_replacing_link(self):
+        (self.source / "dest").mkdir()
+        self.git("mv", "file", "dest/file")
+        (self.source / "z").symlink_to("dest")
+        self.git("add", "z")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "link")
+        self.git("rm", "-q", "z")
+        (self.source / "Z").mkdir()
+        (self.source / "Z/file").write_text("new")
+        self.git("add", "Z/file")
+        repo = self.create()
+        self.assertEqual((repo / "dest/file").read_text(), "tracked")
+        self.assertEqual((repo / "Z/file").read_text(), "new")
+
+    def test_git_pathnames(self):
+        for name in ("HEAD", "a\rb"):
+            (self.source / name).write_text("new")
+        repo = self.create()
+        for name in ("HEAD", "a\rb"):
+            self.assertEqual((repo / name).read_text(), "new")
+
+    def test_rollback_retry(self):
+        (self.source / "mise.toml").touch()
+        (self.source / "sub").mkdir()
+        (self.source / "sub/mise.toml").touch()
+        self.mise.write_text("""#!/bin/sh
+case "$*" in
+  -C*) echo "$2: trusted" ;;
+  *--untrust*) echo "$4" >> "$HOME/released"; test -e "$HOME/retry" || { echo revoke-failed >&2; exit 1; } ;;
+  */sub) echo trust-failed >&2; exit 1 ;;
+esac
+""")
+        result = self.snapshot("create", self.source, success=False)
+        self.assertIn("trust-failed", result.stderr)
+        self.assertIn("revoke-failed", result.stderr)
+        roots = (self.root / "released").read_text().splitlines()
+        self.assertEqual(len(roots), 2)
+        self.assertIn(roots[0], result.stderr)
+        (self.root / "retry").touch()
+        self.snapshot("remove", roots[0])
+        self.assertFalse(Path(roots[0]).parent.exists())

@@ -6,7 +6,7 @@ Usage:
   snapshot.py remove PATH
 
 create clones CHECKOUT with `git clone --shared` into a new temporary directory and
-checks out the change: HEAD plus the checkout's uncommitted and untracked files, REV,
+checks out the change: HEAD plus the checkout's uncommitted and nonignored untracked files except nested repositories, REV,
 or the head of the PR at URL. In CHECKOUT it runs only `git rev-parse`, `git diff-index`,
 `git ls-files` and `mise trust --show`, which leave its index alone. It prints `repo:`, `head:` and, for a
 PR, `base:` lines.
@@ -25,7 +25,6 @@ directory that create didn't make. It first clears the trust and ignore marks cr
 """
 import argparse
 import collections
-import contextlib
 import fnmatch
 import os
 import shutil
@@ -34,6 +33,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 PREFIX = "review-snapshot-"
 MARKER = ".review-snapshot"
@@ -49,10 +49,11 @@ class Failure(Exception):
 
 
 def run(*args, name=None):
-    result = subprocess.run(list(args), capture_output=True, encoding="utf-8", errors="surrogateescape")
+    result = subprocess.run(args, capture_output=True)
     if result.returncode:
-        raise Failure(f"{name or ' '.join(args[:2])}: {result.stderr.strip() or result.stdout.strip()}")
-    return result.stdout
+        detail = (result.stderr.strip() or result.stdout.strip()).decode("utf-8", "surrogateescape")
+        raise Failure(f"{name or ' '.join(args[:2])}: {detail}")
+    return result.stdout.decode("utf-8", "surrogateescape")
 
 
 def git(repo, *args):
@@ -90,7 +91,6 @@ def mise_file(parts):
 
 def mise_entries(repo):
     """Map each config root in the snapshot, relative to it, to the mise files and links under that root."""
-    # Walks the files, not git's list, so an untracked nested repository copied whole is covered too.
     roots = collections.defaultdict(list)
     for folder, dirs, files in os.walk(repo):
         dirs[:] = [name for name in dirs if name != ".git"]
@@ -139,7 +139,7 @@ def release_mise(snapshot):
     # Clear create's trust and ignore marks; --untrust clears both. A check can replace a root with a file, or with a
     # link mise would follow out of the snapshot, so delete the repo first and untrust fresh empty folders at each root.
     repo = os.path.join(snapshot, "repo")
-    with open(os.path.join(snapshot, MARKER), encoding="utf-8", errors="surrogateescape") as file:
+    with open(os.path.join(snapshot, MARKER), newline="", encoding="utf-8", errors="surrogateescape") as file:
         roots = sorted(set(filter(None, file.read().split("\0"))))
     if not roots:
         return
@@ -148,10 +148,16 @@ def release_mise(snapshot):
     # clear unlinks a repo a check replaced with a link or file, rather than following it.
     clear(repo)
     real = os.path.realpath(repo)
+    failures = []
     for root in roots:
         if os.path.commonpath([real, root]) == real:
-            os.makedirs(root, exist_ok=True)
-            run("mise", "trust", "--untrust", "--", root)
+            try:
+                os.makedirs(root, exist_ok=True)
+                run("mise", "trust", "--untrust", "--", root)
+            except (Failure, OSError) as exc:
+                failures.append(f"{root}: {exc}")
+    if failures:
+        raise Failure("\n".join(failures))
     clear(repo)
 
 
@@ -163,8 +169,11 @@ def is_link(path):
 
 
 def writable(path):
-    mode = os.lstat(path).st_mode
-    os.chmod(path, mode | (stat.S_IRWXU if stat.S_ISDIR(mode) else stat.S_IWRITE))
+    info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode):
+        os.chmod(path, info.st_mode | stat.S_IRWXU)
+    elif os.name == "nt" and info.st_nlink == 1:
+        os.chmod(path, info.st_mode | stat.S_IWRITE)
 
 
 def delete(path):
@@ -173,7 +182,7 @@ def delete(path):
     writable(path)
     for root, dirs, files in os.walk(path):
         dirs[:] = [name for name in dirs if not is_link(os.path.join(root, name))]
-        for name in dirs + files:
+        for name in dirs + (files if os.name == "nt" else []):
             if not is_link(os.path.join(root, name)):
                 writable(os.path.join(root, name))
     shutil.rmtree(path)
@@ -187,39 +196,62 @@ def clear(path):
 
 
 def copy_uncommitted(checkout, repo):
-    changed = git(checkout, "diff-index", "-z", "--name-only", "HEAD").split("\0")
-    untracked = git(checkout, "ls-files", "-z", "-o", "--exclude-standard").split("\0")
+    changed = set(git(checkout, "diff-index", "-z", "--no-renames", "--name-only", "HEAD", "--").split("\0"))
+    changed.discard("")
+    entries = git(checkout, "ls-files", "-z", "-t", "-co", "--exclude-standard").split("\0")
     root = os.path.normcase(os.path.realpath(repo))
-    for path in filter(None, changed + untracked):
-        nested = path.endswith("/")
-        path = path.rstrip("/")
-        source, target = os.path.join(checkout, path), os.path.join(repo, path)
-        # A tracked symlink can differ only in case from a new directory on a case-insensitive filesystem.
+
+    def destination(path):
+        target = os.path.join(repo, path)
         parent = os.path.normcase(os.path.realpath(os.path.dirname(target)))
         if os.path.commonpath([root, parent]) != root:
             raise Failure(f"{path}: its directory in the snapshot resolves outside it")
-        if nested:
-            # ls-files lists an untracked repository as one directory entry.
-            clear(target)
-            shutil.copytree(source, target, symlinks=True)
+        return target
+
+    # Remove old spellings and parent links before handling children on case-insensitive volumes.
+    for path in sorted(changed, key=lambda name: name.count("/")):
+        target = destination(path)
+        if os.path.islink(target) or os.path.isfile(target):
+            os.remove(target)
+            parent = os.path.dirname(target)
+            while parent != repo:
+                try:
+                    os.rmdir(parent)
+                except OSError:
+                    break
+                parent = os.path.dirname(parent)
+
+    skipped = set()
+    for entry in filter(None, entries):
+        path = entry[2:]
+        if entry[0] != "?" and path not in changed:
             continue
-        if os.path.isdir(source) and not os.path.islink(source):
-            # A file replaced by a directory; ls-files lists the files in it.
-            if not os.path.isdir(target) or os.path.islink(target):
-                clear(target)
+        relative = Path(path)
+        if entry[0] == "?":
+            # An outer index tracking siblings can make Git enumerate a nested repo file by file.
+            nested = next((parent for parent in relative.parents if parent.parts and
+                           os.path.lexists(Path(checkout) / parent / ".git")), None)
+            if path.endswith("/") or nested:
+                skipped.add(str(nested or relative))
+                continue
+        if any(is_link(Path(checkout) / parent) for parent in relative.parents):
             continue
+        source = os.path.join(checkout, path)
+        if not os.path.lexists(source) or (os.path.isdir(source) and not os.path.islink(source)):
+            continue
+        target = destination(path)
         clear(target)
-        if not os.path.lexists(source):
-            continue
         os.makedirs(os.path.dirname(target), exist_ok=True)
         if os.path.islink(source):
             os.symlink(os.readlink(source), target, target_is_directory=os.path.isdir(source))
         else:
             shutil.copy2(source, target, follow_symlinks=False)
+    for nested in sorted(skipped):
+        print(f"unverified: skipped untracked files in nested repository {nested!r}", file=sys.stderr)
 
 
 def create(args):
-    checkout = git(os.path.abspath(args.checkout), "rev-parse", "--show-toplevel").strip()
+    checkout = git(os.path.abspath(args.checkout), "rev-parse", "--show-toplevel").removesuffix("\n")
     if args.pr:
         pr = run("gh", "pr", "view", args.pr, "--json", "number,headRefOid,baseRefOid,url", "--jq",
                  '[.number, .headRefOid, .baseRefOid, .url] | @tsv').strip().split("\t")
@@ -228,7 +260,6 @@ def create(args):
         head, base = commit(checkout, args.rev or "HEAD"), None
     tmp = tempfile.mkdtemp(prefix=PREFIX)
     repo, marker = os.path.join(tmp, "repo"), os.path.join(tmp, MARKER)
-    made = False
     try:
         open(marker, "w").close()
         run("git", "clone", "-q", "--shared", "--no-checkout", "--", checkout, repo)
@@ -242,15 +273,14 @@ def create(args):
         if not args.rev and not args.pr:
             copy_uncommitted(checkout, repo)
         untrusted = trust_mise(checkout, repo, marker)
-        made = True
-    finally:
-        if not made:
-            try:
-                # Report the original error, not a failed cleanup.
-                with contextlib.suppress(Failure, OSError):
-                    release_mise(tmp)
-            finally:
-                delete(tmp)
+    except BaseException:
+        try:
+            if os.path.isfile(marker):
+                release_mise(tmp)
+            delete(tmp)
+        except (Failure, OSError) as exc:
+            print(f"cleanup failed: {exc}\nretry remove: {repo}", file=sys.stderr)
+        raise
     print(f"repo: {repo}")
     print(f"head: {head}")
     if base:
@@ -294,6 +324,9 @@ def main():
     drop.add_argument("path", help="the repo path create printed, or its parent")
     drop.set_defaults(func=remove)
     args = parser.parse_args()
+    # Git hooks can export absolute paths to the original index and worktree.
+    for key in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"):
+        os.environ.pop(key, None)
     # Turn a harness timeout's SIGTERM into SystemExit, so create deletes its temporary directory.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
