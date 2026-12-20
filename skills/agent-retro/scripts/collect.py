@@ -21,6 +21,7 @@ and subcommand, and inline scripts by the paths and hosts they touch.
 import argparse
 import collections
 import concurrent.futures
+import contextlib
 import datetime as dt
 import glob
 import json
@@ -110,13 +111,70 @@ def parse_ts(value):
     return dt.datetime.fromisoformat(value)
 
 
+SECRET_NAME = r"""[\w-]*(?:token|password|passwd|pwd(?=["':=])|secret|api[-_]?key|access[-_]?key|private[-_]?key|authorization|cookie|credentials?)\b"""
+SECRET_VALUE = r"""(?:\\".*?(?:\\"|$)|(?:"(?:[^"\\]|\\.)*(?:"|$)|'[^']*(?:'|$)|\\.|[^\s"'\\])+)"""
+QUOTED_TAIL = r"""(?:(?![;|&]|[\]},]+["'])""" + SECRET_VALUE + ")?"
+CURL_FLAG = r"-(?:[a-zA-Z]*?[ubU]|-(?:user|proxy-user|cookie|oauth2-bearer))"
+CURL_CREDENTIAL = re.compile(r"""(?<![\w-])(""" + CURL_FLAG + r"""(?:["']\s*,\s*|[ =]*))""" + SECRET_VALUE)
+QUOTED_ASSIGNMENT = re.compile(
+    r"""(["'])((?i:""" + SECRET_NAME + r"""=)|""" + CURL_FLAG + r""")(?:\\.|(?!\1)[^\\])+\1""" + QUOTED_TAIL
+)
+
+CREDENTIAL = re.compile(
+    r"""(?ix)
+    (
+      (?<![\w-])""" + SECRET_NAME + r"""
+      (?:\\?["']?\s*[=:]\s*|\\?["']\s*,\s*|[ ]+(?!(?:counts?|usage|expired|has[ ]expired)(?:\s|$)))
+      (?:(?:bearer|basic|token|apikey)[ ]+)?
+      | \bbearer[ ]+
+      | (?<!\S)(?:-u[ ]*|--user(?:[ ]+|=))
+    )
+    """ + SECRET_VALUE
+)
+
+
+def redact_string(match):
+    try:
+        decoded = json.loads(match[0])
+    except ValueError:
+        return match[0]
+    clean = redact_plain(decoded)
+    return match[0] if clean == decoded else json.dumps(clean)
+
+
+def redact(text):
+    # Decode quoted arguments even inside a pasted command or tool call.
+    text = QUOTED_ASSIGNMENT.sub(r"\1\2[redacted]\1", text)
+    if "\\" in text:
+        text = re.sub(r'"(?:[^"\\]|\\.)*"', redact_string, text)
+    return redact_plain(text)
+
+
+def redact_plain(text):
+    text = re.sub(r"\\\r?\n", "", text).replace("\t", " ")
+    text = re.sub(r"(?i)(?<![\w+.-])([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1[redacted]@", text)
+    text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+                  "[redacted]", text, flags=re.S)
+    text = re.sub(r"\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{12,}", "[redacted]", text)
+    text = re.sub(r"""(?i)(["'])(""" + SECRET_NAME + r"""):(?:\\.|(?!\1)[^\\\n])*\1""" + QUOTED_TAIL,
+                  r"\1[\2-redacted]\1", text)
+    text = re.sub(r"(?i)\b(cookie|authorization):[^\r\n]*", r"[\1-redacted]", text)
+    if re.search(r"\bcurl\b", text):
+        text = CURL_CREDENTIAL.sub(r"\1[redacted]", text)
+    return CREDENTIAL.sub(r"\1[redacted]", text)
+
+
+def emit(text, *, file=sys.stdout):
+    print("\t".join(redact(field) for field in text.split("\t")), file=file)
+
+
 def clip(text, n=200):
-    text = re.sub(r"[\s\x00-\x1f\x7f]+", " ", text or "").strip()
+    text = re.sub(r"[\s\x00-\x1f\x7f]+", " ", redact(text or "")).strip()
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
 def clip_match(text, pattern, n=600):
-    flat = re.sub(r"[\s\x00-\x1f\x7f]+", " ", text or "").strip()
+    flat = re.sub(r"[\s\x00-\x1f\x7f]+", " ", redact(text or "")).strip()
     if len(flat) <= n:
         return flat
     match = pattern.search(flat)
@@ -131,16 +189,62 @@ def clip_match(text, pattern, n=600):
 
 def read_jsonl(path):
     with open(path, encoding="utf-8", errors="replace") as handle:
-        lines = handle.readlines()
-    for number, line in enumerate(lines, 1):
-        if not line.strip():
-            continue
-        try:
-            yield json.loads(line)
-        except json.JSONDecodeError as exc:
-            # A live session can end in a half-written, unterminated line.
-            if number != len(lines) or line.endswith("\n"):
-                errors.append(f"{path}:{number}: {exc}")
+        for number, line in enumerate(handle, 1):
+            if line.strip():
+                yield number, line
+
+
+def log_timestamp(value):
+    ts = parse_ts(value)
+    if ts:
+        if ts.tzinfo is None:
+            raise ValueError("missing time zone")
+        ts.astimezone()
+    return ts
+
+
+def decode_record(line):
+    record = json.loads(line)
+    if re.search(r"\\u[dD][89A-Fa-f]", line):
+        json.dumps(record, ensure_ascii=False).encode("utf-8")
+    if not isinstance(record, dict):
+        raise ValueError("expected an object")
+    if not isinstance(record.get("cwd", ""), str):
+        raise ValueError("invalid working directory")
+    if record.get("type") == "session_meta":
+        payload = record.get("payload") or {}
+        if not isinstance(payload.get("id"), str) or not isinstance(payload.get("cwd", ""), str):
+            raise ValueError("invalid session metadata")
+        source = payload.get("source")
+        sub = source.get("subagent") if isinstance(source, dict) else None
+        spawn = sub.get("thread_spawn", {}) if isinstance(sub, dict) else {}
+        parent = payload.get("parent_thread_id") or spawn.get("parent_thread_id")
+        if parent is not None and not isinstance(parent, str):
+            raise ValueError("invalid parent")
+        payload["parent_thread_id"] = parent
+    if "timestamp" in record:
+        record["timestamp"] = log_timestamp(record["timestamp"])
+    return record
+
+
+@contextlib.contextmanager
+def record_errors(path, number, line="\n"):
+    try:
+        yield
+    except json.JSONDecodeError as exc:
+        # A live session can end in a half-written, unterminated line.
+        if line.endswith("\n"):
+            errors.append(f"{path}:{number}: {exc}")
+    except (ValueError, TypeError, AttributeError, OverflowError, OSError, RecursionError):
+        errors.append(f"{path}:{number}: invalid record or timestamp")
+
+
+def retro_prompt(text, meta=False):
+    text = text.lstrip()
+    if meta or text.startswith(SKIP_USER):
+        command = re.match(r"(?:<command-message>.*?</command-message>\s*)?(<command-name>[^<]+)", text, re.S)
+        return command and RETRO_PROMPT.match(command.group(1))
+    return RETRO_PROMPT.search(text)
 
 
 def text_of(content):
@@ -169,6 +273,9 @@ class Session:
         self.copied_until = None  # a fork's log starts with its original's records, up to this time
 
     def add(self, ts, kind, text):
+        if not isinstance(text, str):
+            raise ValueError("invalid event text")
+        text.encode("utf-8")
         self.events.append((ts, kind, text))
         if ts and (self.start is None or ts < self.start):
             self.start = ts
@@ -190,58 +297,61 @@ def load_claude(path):
     usage_by_msg = {}
     recognized = 0
     unrecognized_messages = 0
-    for index_line, record in enumerate(read_jsonl(path)):
-        kind = record.get("type")
-        if kind not in ("user", "assistant"):
-            unrecognized_messages += "message" in record
-            continue
-        recognized += 1
-        ts = parse_ts(record.get("timestamp"))
-        if ts and record.get("forkedFrom"):
-            session.copied_until = max(ts, session.copied_until or ts)
-        session.cwd = session.cwd or record.get("cwd", "")
-        message = record.get("message") or {}
-        content = message.get("content")
-        if kind == "user":
-            if record.get("isMeta"):
+    for index_line, line in read_jsonl(path):
+        with record_errors(path, index_line, line):
+            record = decode_record(line)
+            kind = record.get("type")
+            if kind not in ("user", "assistant"):
+                unrecognized_messages += "message" in record
                 continue
+            recognized += 1
+            ts = record.get("timestamp")
+            if ts and record.get("forkedFrom"):
+                session.copied_until = max(ts, session.copied_until or ts)
+            session.cwd = session.cwd or record.get("cwd", "")
+            message = record.get("message") or {}
+            content = message.get("content")
             blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
-            for block in blocks:
-                btype = block.get("type")
-                if btype == "text":
-                    text = block.get("text", "")
-                    if not text.lstrip().startswith(SKIP_USER) and RETRO_PROMPT.search(text):
-                        session.retro = True
-                    session.add(ts, "user", text)
-                elif btype == "image":
-                    session.add(ts, "image", "")
-                elif btype == "tool_result":
-                    result = text_of(block.get("content"))
-                    name = tool_names.get(block.get("tool_use_id"), "")
-                    session.add(ts, "result-error" if block.get("is_error") else "result", f"{name}: {result}")
-        else:
-            usage = message.get("usage")
-            if isinstance(usage, dict):
-                total = sum(
-                    usage.get(k) or 0
-                    for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
-                )
-                mid = message.get("id") or index_line
-                prev_ts, prev_total = usage_by_msg.get(mid, (ts, 0))
-                if total >= prev_total:
-                    usage_by_msg[mid] = (ts or prev_ts, total)
-            for block in content or []:
-                btype = block.get("type")
-                if btype == "text":
-                    session.add(ts, "assistant", block.get("text", ""))
-                elif btype == "tool_use":
-                    name, data = block.get("name", ""), block.get("input") or {}
-                    tool_names[block.get("id")] = name
-                    if name == "Skill" and re.fullmatch(RETRO_SKILL, str(data.get("skill"))):
-                        session.retro = True
-                    if name == "Bash" and isinstance(data.get("command"), str):
-                        session.commands.append((ts, data["command"]))
-                    session.add(ts, "call", f"{name} {json.dumps(data, ensure_ascii=False)}")
+            if kind == "user":
+                for block in blocks:
+                    btype = block.get("type")
+                    if record.get("isMeta") and btype != "text":
+                        continue
+                    if btype == "text":
+                        text = block.get("text", "")
+                        if not record.get("forkedFrom") and retro_prompt(text, record.get("isMeta")):
+                            session.retro = True
+                        if not record.get("isMeta"):
+                            session.add(ts, "user", text)
+                    elif btype == "image":
+                        session.add(ts, "image", "")
+                    elif btype == "tool_result":
+                        result = text_of(block.get("content"))
+                        name = tool_names.get(block.get("tool_use_id"), "")
+                        session.add(ts, "result-error" if block.get("is_error") else "result", f"{name}: {result}")
+            else:
+                usage = message.get("usage")
+                if isinstance(usage, dict):
+                    total = sum(
+                        usage.get(k) or 0
+                        for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+                    )
+                    mid = message.get("id") or index_line
+                    prev_ts, prev_total = usage_by_msg.get(mid, (ts, 0))
+                    if total >= prev_total:
+                        usage_by_msg[mid] = (ts or prev_ts, total)
+                for block in blocks:
+                    btype = block.get("type")
+                    if btype == "text":
+                        session.add(ts, "assistant", block.get("text", ""))
+                    elif btype == "tool_use":
+                        name, data = block.get("name", ""), block.get("input") or {}
+                        tool_names[block.get("id")] = name
+                        if not record.get("forkedFrom") and name == "Skill" and re.fullmatch(RETRO_SKILL, str(data.get("skill"))):
+                            session.retro = True
+                        if name == "Bash" and isinstance(data.get("command"), str):
+                            session.commands.append((ts, data["command"]))
+                        session.add(ts, "call", f"{name} {json.dumps(data, ensure_ascii=False)}")
     session.tokens.extend((u_ts, u_tot) for u_ts, u_tot in usage_by_msg.values() if u_tot)
     # A session closed before any message holds only metadata records. A format change that also
     # renames the `message` field would slip past this check.
@@ -292,62 +402,63 @@ def load_codex(path):
     session = Session("codex", os.path.basename(path)[:-6], path)
     recognized = 0
     prev_tokens = 0
-    for record in read_jsonl(path):
-        payload = record.get("payload") or {}
-        ts = parse_ts(record.get("timestamp"))
-        rtype, ptype = record.get("type"), payload.get("type")
-        if rtype == "session_meta":
-            recognized += 1
-            session.id = payload.get("id", session.id)
-            session.cwd = payload.get("cwd", "")
-            source = payload.get("source")
-            spawn = source.get("subagent", {}).get("thread_spawn", {}) if isinstance(source, dict) and isinstance(source.get("subagent"), dict) else {}
-            session.parent = payload.get("parent_thread_id") or spawn.get("parent_thread_id")
-            session.is_subagent = bool(session.parent or (isinstance(source, dict) and source.get("subagent")))
-            session.add(ts, "meta", "")
-        elif rtype == "response_item" and ptype == "message" and payload.get("role") == "user":
-            recognized += 1
-            text = text_of(payload.get("content"))
-            if not text.lstrip().startswith(SKIP_USER) and RETRO_PROMPT.search(text):
-                session.retro = True
-            session.add(ts, "user", text)
-        elif rtype == "response_item" and ptype == "message" and payload.get("role") == "assistant":
-            recognized += 1
-            session.add(ts, "assistant", text_of(payload.get("content")))
-        elif rtype == "response_item" and ptype in ("function_call", "custom_tool_call"):
-            recognized += 1
-            raw = payload.get("arguments") if ptype == "function_call" else payload.get("input")
-            raw = raw if isinstance(raw, str) else json.dumps(raw)
-            session.add(ts, "call", f"{payload.get('name', '')} {raw}")
-        elif rtype == "response_item" and ptype in ("function_call_output", "custom_tool_call_output"):
-            recognized += 1
-            session.add(ts, *codex_result(payload.get("output")))
-        elif rtype == "event_msg" and ptype == "item_completed":
-            item = payload.get("item") or {}
-            if item.get("type") != "CommandExecution" or item.get("status") == "declined":
-                continue
-            recognized += 1
-            argv = item.get("command")
-            if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
-                continue
-            if len(argv) == 3 and os.path.basename(argv[0]) in ("bash", "sh", "zsh") and argv[1] in ("-lc", "-c"):
-                session.commands.append((ts, argv[2]))
-            else:
-                session.commands.append((ts, shlex.join(argv)))
-        elif rtype == "event_msg" and ptype == "token_count":
-            info = payload.get("info") or {}
-            tot = (info.get("total_token_usage") or {}).get("total_tokens")
-            last = (info.get("last_token_usage") or {}).get("total_tokens")
-            if isinstance(tot, int):
-                if tot > prev_tokens:
-                    session.tokens.append((ts, tot - prev_tokens))
-                elif tot < prev_tokens and isinstance(last, int) and last > 0:
+    for index_line, line in read_jsonl(path):
+        with record_errors(path, index_line, line):
+            record = decode_record(line)
+            payload = record.get("payload") or {}
+            ts = record.get("timestamp")
+            rtype, ptype = record.get("type"), payload.get("type")
+            if rtype == "session_meta":
+                recognized += 1
+                session.id = payload.get("id", session.id)
+                session.cwd = payload.get("cwd", "")
+                source = payload.get("source")
+                session.parent = payload.get("parent_thread_id")
+                session.is_subagent = bool(session.parent or (isinstance(source, dict) and source.get("subagent")))
+                session.add(ts, "meta", "")
+            elif rtype == "response_item" and ptype == "message" and payload.get("role") == "user":
+                recognized += 1
+                text = text_of(payload.get("content"))
+                if retro_prompt(text):
+                    session.retro = True
+                session.add(ts, "user", text)
+            elif rtype == "response_item" and ptype == "message" and payload.get("role") == "assistant":
+                recognized += 1
+                session.add(ts, "assistant", text_of(payload.get("content")))
+            elif rtype == "response_item" and ptype in ("function_call", "custom_tool_call"):
+                recognized += 1
+                raw = payload.get("arguments") if ptype == "function_call" else payload.get("input")
+                raw = raw if isinstance(raw, str) else json.dumps(raw)
+                session.add(ts, "call", f"{payload.get('name', '')} {raw}")
+            elif rtype == "response_item" and ptype in ("function_call_output", "custom_tool_call_output"):
+                recognized += 1
+                session.add(ts, *codex_result(payload.get("output")))
+            elif rtype == "event_msg" and ptype == "item_completed":
+                item = payload.get("item") or {}
+                if item.get("type") != "CommandExecution" or item.get("status") == "declined":
+                    continue
+                recognized += 1
+                argv = item.get("command")
+                if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+                    continue
+                if len(argv) == 3 and os.path.basename(argv[0]) in ("bash", "sh", "zsh") and argv[1] in ("-lc", "-c"):
+                    session.commands.append((ts, argv[2]))
+                else:
+                    session.commands.append((ts, shlex.join(argv)))
+            elif rtype == "event_msg" and ptype == "token_count":
+                info = payload.get("info") or {}
+                tot = (info.get("total_token_usage") or {}).get("total_tokens")
+                last = (info.get("last_token_usage") or {}).get("total_tokens")
+                if isinstance(tot, int):
+                    if tot > prev_tokens:
+                        session.tokens.append((ts, tot - prev_tokens))
+                    elif tot < prev_tokens and isinstance(last, int) and last > 0:
+                        session.tokens.append((ts, last))
+                    prev_tokens = tot
+                elif isinstance(last, int) and last > 0:
                     session.tokens.append((ts, last))
-                prev_tokens = tot
-            elif isinstance(last, int) and last > 0:
-                session.tokens.append((ts, last))
-        elif rtype == "event_msg" and ptype == "turn_aborted" and payload.get("reason") == "interrupted":
-            session.add(ts, "interrupt", "")
+            elif rtype == "event_msg" and ptype == "turn_aborted" and payload.get("reason") == "interrupted":
+                session.add(ts, "interrupt", "")
     if not recognized and os.path.getsize(path) > 0:
         errors.append(f"{path}: no recognized records; the log format may have changed")
     return session
@@ -374,7 +485,9 @@ CURSOR_COMPACTION = ("<available_subagent_types", "<dynamic_tool_catalog", "<use
 
 
 def cursor_id(raw):
-    return raw[6:] if raw and raw.startswith("agent-") else raw
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("invalid agent id")
+    return raw[6:] if raw.startswith("agent-") else raw
 
 
 def parse_cursor_ts(text):
@@ -401,7 +514,7 @@ def cursor_user_text(raw):
         r"<user_query>\s*(.*?)\s*</user_query>", raw, re.S
     )
     body = CURSOR_WRAPPER_TAGS.sub("", match.group(1) if match else raw)
-    retro = not body.lstrip().startswith(SKIP_USER) and bool(RETRO_PROMPT.search(body))
+    retro = bool(retro_prompt(body))
     body = CURSOR_SKILL_BLOCK.sub("", body)
     body = re.sub(r"(?:^|\n)\[Image\](?=\n|$)", "", body).strip()
     return ts, body, has_image, retro
@@ -470,43 +583,51 @@ def cursor_index(cache={}):
         try:
             conn = sqlite3.connect(f"file:{urllib.parse.quote(db, safe='/:')}?mode=ro", uri=True, timeout=1.0)
             by_run = {}
-            for agent_id, workspace_ref in conn.execute("SELECT agent_id, workspace_ref FROM agents"):
-                sid = cursor_id(agent_id)
-                data[sid] = {"cwd": workspace_ref or "", "start": None, "events": [], "tokens": []}
+            agents = conn.execute("SELECT agent_id, workspace_ref FROM agents")
+            for number, (agent_id, workspace_ref) in enumerate(agents, 1):
+                with record_errors(db, f"agent {number}"):
+                    sid = cursor_id(agent_id)
+                    if workspace_ref is not None and not isinstance(workspace_ref, str):
+                        raise ValueError("invalid workspace")
+                    data[sid] = {"cwd": workspace_ref or "", "start": None, "events": [], "tokens": []}
             for run_id, agent_id, status, error_code, usage_json, started_at, finished_at, cancelled_at in conn.execute(
                 "SELECT run_id, agent_id, status, error_code, usage_json, started_at, finished_at, cancelled_at FROM runs ORDER BY turn_number"
             ):
-                sid = cursor_id(agent_id)
-                entry = data.setdefault(sid, {"cwd": "", "start": None, "events": [], "tokens": []})
-                by_run[run_id] = entry
-                if started_at and entry["start"] is None:
-                    entry["start"] = parse_ts(started_at)
-                if usage_json:
-                    try:
-                        usage = json.loads(usage_json)
-                    except json.JSONDecodeError:
-                        usage = None
-                    if isinstance(usage, dict):
-                        total = usage.get("totalTokens") or ((usage.get("inputTokens") or 0) + (usage.get("outputTokens") or 0))
-                        if total:
-                            entry["tokens"].append((parse_ts(finished_at or started_at), total))
-                if cancelled_at or status in ("CANCELLED", "ABORTED"):
-                    entry["events"].append((parse_ts(cancelled_at or finished_at or started_at), "interrupt", f"run {status}"))
-                elif error_code or status == "ERROR":
-                    entry["events"].append((parse_ts(finished_at or started_at), "result-error", f"run: {error_code or status}"))
-            for run_id, created_at, payload_json in conn.execute(
-                "SELECT run_id, created_at, payload_json FROM run_events WHERE payload_json IS NOT NULL ORDER BY run_id, seq"
+                with record_errors(db, f"run {run_id}"):
+                    sid = cursor_id(agent_id)
+                    entry = data.setdefault(sid, {"cwd": "", "start": None, "events": [], "tokens": []})
+                    by_run[run_id] = entry
+                    start = log_timestamp(started_at)
+                    end = log_timestamp(finished_at) or start
+                    cancelled = log_timestamp(cancelled_at)
+                    if entry["start"] is None:
+                        entry["start"] = start
+                    if usage_json:
+                        try:
+                            usage = json.loads(usage_json)
+                        except json.JSONDecodeError:
+                            usage = None
+                        if isinstance(usage, dict):
+                            total = usage.get("totalTokens") or ((usage.get("inputTokens") or 0) + (usage.get("outputTokens") or 0))
+                            if isinstance(total, int) and total:
+                                entry["tokens"].append((end, total))
+                    if cancelled_at or status in ("CANCELLED", "ABORTED"):
+                        entry["events"].append((cancelled or end, "interrupt", f"run {status}"))
+                    elif error_code or status == "ERROR":
+                        entry["events"].append((end, "result-error", f"run: {error_code or status}"))
+            for run_id, seq, created_at, payload_json in conn.execute(
+                "SELECT run_id, seq, created_at, payload_json FROM run_events WHERE payload_json IS NOT NULL ORDER BY run_id, seq"
             ):
                 entry = by_run.get(run_id)
                 if entry is None:
                     continue
-                try:
+                with record_errors(db, f"run {run_id} event {seq}"):
                     record = json.loads(payload_json)
-                except json.JSONDecodeError:
-                    continue
-                msg = record.get("message") or {}
-                if msg.get("type") == "tool_call" and msg.get("status") == "completed":
-                    entry["events"].append((parse_ts(created_at), *cursor_tool_result(msg)))
+                    msg = record.get("message") or {}
+                    if msg.get("type") == "tool_call" and msg.get("status") == "completed":
+                        kind, text = cursor_tool_result(msg)
+                        text.encode("utf-8")
+                        entry["events"].append((log_timestamp(created_at), kind, text))
         except sqlite3.Error as exc:
             errors.append(f"{db}: {exc}")
         finally:
@@ -535,67 +656,70 @@ def load_cursor(path):
     recognized = 0
     last_user = None
     replayed = False
-    for record in read_jsonl(path):
-        role = record.get("role")
-        if role not in ("user", "assistant"):
-            if record.get("type") == "turn_ended":
-                recognized += 1
-                status = record.get("status")
-                if status and status != "success":
-                    kind = "interrupt" if re.search(r"cancel|abort|interrupt", str(status), re.I) else "result-error"
-                    session.add(ts, kind, f"turn_ended: {status}")
-            continue
-        recognized += 1
-        content = (record.get("message") or {}).get("content")
-        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
-        if role == "user":
-            raw_parts = []
-            has_img_block = False
-            for block in blocks:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "text":
-                    raw_parts.append(block.get("text", ""))
-                elif btype == "image":
-                    has_img_block = True
-            raw = "\n".join(raw_parts)
-            msg_ts, body, has_image, retro = cursor_user_text(raw)
-            if msg_ts:
-                ts = msg_ts
-            if retro:
-                session.retro = True
-            if body.lstrip().startswith(CURSOR_COMPACTION):
-                replayed = True
+    for index_line, line in read_jsonl(path):
+        with record_errors(path, index_line, line):
+            record = decode_record(line)
+            role = record.get("role")
+            if role not in ("user", "assistant"):
+                if record.get("type") == "turn_ended":
+                    recognized += 1
+                    status = record.get("status")
+                    if status and status != "success":
+                        kind = "interrupt" if re.search(r"cancel|abort|interrupt", str(status), re.I) else "result-error"
+                        session.add(ts, kind, f"turn_ended: {status}")
                 continue
-            if replayed and (ts, body) == last_user:
+            recognized += 1
+            content = (record.get("message") or {}).get("content")
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+            if role == "user":
+                raw_parts = []
+                has_img_block = False
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text":
+                        raw_parts.append(block.get("text", ""))
+                    elif btype == "image":
+                        has_img_block = True
+                raw = "\n".join(raw_parts)
+                msg_ts, body, has_image, retro = cursor_user_text(raw)
+                if msg_ts:
+                    msg_ts.astimezone()
+                    ts = msg_ts
+                if retro:
+                    session.retro = True
+                if body.lstrip().startswith(CURSOR_COMPACTION):
+                    replayed = True
+                    continue
+                if replayed and (ts, body) == last_user:
+                    replayed = False
+                    continue
                 replayed = False
-                continue
-            replayed = False
-            if body:
-                last_user = (ts, body)
-            if has_img_block or has_image:
-                session.add(ts, "image", "")
-            if body:
-                session.add(ts, "user", body)
-        else:
-            for block in blocks:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "text":
-                    session.add(ts, "assistant", block.get("text", ""))
-                elif btype == "tool_use":
-                    name, data = block.get("name", ""), block.get("input") or {}
-                    if name == "Shell" and isinstance(data.get("command"), str):
-                        session.commands.append((ts, data["command"]))
-                    if name == "CallDynamicTool":
-                        ns, tn = data.get("namespace", ""), data.get("toolName", "")
-                        call_name = f"{ns}:{tn}" if ns and tn else (tn or name)
-                        call_data = data.get("arguments") if isinstance(data.get("arguments"), dict) else data
-                    else:
-                        call_name, call_data = name, data
-                    session.add(ts, "call", f"{call_name} {json.dumps(call_data, ensure_ascii=False)}")
+                if body:
+                    last_user = (ts, body)
+                if has_img_block or has_image:
+                    session.add(ts, "image", "")
+                if body:
+                    session.add(ts, "user", body)
+            else:
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text":
+                        session.add(ts, "assistant", block.get("text", ""))
+                    elif btype == "tool_use":
+                        name, data = block.get("name", ""), block.get("input") or {}
+                        if name == "Shell" and isinstance(data.get("command"), str):
+                            session.commands.append((ts, data["command"]))
+                        if name == "CallDynamicTool":
+                            ns, tn = data.get("namespace", ""), data.get("toolName", "")
+                            call_name = f"{ns}:{tn}" if ns and tn else (tn or name)
+                            call_data = data.get("arguments") if isinstance(data.get("arguments"), dict) else data
+                        else:
+                            call_name, call_data = name, data
+                        session.add(ts, "call", f"{call_name} {json.dumps(call_data, ensure_ascii=False)}")
     if info and info["events"]:
         for ev_ts, kind, text in info["events"]:
             session.add(ev_ts or ts, kind, text)
@@ -623,18 +747,12 @@ LOADERS = {"claude-code": load_claude, "codex": load_codex, "cursor": load_curso
 def codex_index():
     index = {}
     for path in glob.glob(os.path.join(CODEX, "**", "*.jsonl"), recursive=True):
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    break
+        for index_line, line in read_jsonl(path):
+            with record_errors(path, index_line, line):
+                record = decode_record(line)
                 if record.get("type") == "session_meta":
                     payload = record.get("payload") or {}
-                    source = payload.get("source")
-                    sub = source.get("subagent") if isinstance(source, dict) else None
-                    spawn = sub.get("thread_spawn", {}) if isinstance(sub, dict) else {}
-                    index[("codex", payload.get("id"))] = (payload.get("parent_thread_id") or spawn.get("parent_thread_id"), path)
+                    index[("codex", payload["id"])] = (payload.get("parent_thread_id"), path)
                     break
     return index
 
@@ -719,7 +837,7 @@ def signals(session):
         elif kind == "result":
             match = MASKED.search(text)
             if match:
-                yield ts, "masked-error", text[max(0, match.start() - 60):]
+                yield ts, "masked-error", clip_match(text, MASKED, 200)
         elif kind == "call":
             name = text.split(" ", 1)[0]
             if BROWSER.search(name):
@@ -780,7 +898,7 @@ def command_keys(command):
     if heredoc or flag:
         if stripped.count("\n") >= 4 or len(stripped) >= 300:
             targets = set()
-            for host, path, db in TARGET.findall(stripped):
+            for host, path, db in TARGET.findall(redact(stripped)):
                 targets.add(host or db or re.sub(r"^/(Users|home)/[^/]+", "~", path))
             interpreter = (heredoc or flag).group(1).rstrip("3")
             if targets:
@@ -793,7 +911,8 @@ def command_keys(command):
     # Drop heredoc bodies; they are data or inline scripts, not commands.
     stripped = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\b", "", stripped, flags=re.S)
     stripped = re.sub(r"\d?>&\d|&>", " ", stripped)
-    for segment in split_commands(stripped):
+    for raw in split_commands(stripped):
+        segment = redact(raw)
         try:
             words = shlex.split(segment, comments=True)
         except ValueError:
@@ -822,7 +941,7 @@ def command_keys(command):
             if program == "gh" and len(rest) > 1:
                 key += " " + (re.sub(r"\d+", "N", rest[1]) if rest[0] == "api" else rest[1])
         elif program == "curl":
-            hosts = re.findall(r"https?://([\w.-]+)", segment)
+            hosts = re.findall(r"https?://(?:[^/\s]*@)?([\w.-]+)", raw)
             key += " " + (hosts[0] if hosts else "")
         yield key.strip()
 
@@ -921,9 +1040,14 @@ def remove_when(repos):
     for repo in sorted(repos):
         # Every worktree's HEAD, so a fix committed on a worktree branch counts before the main checkout has it.
         listing = subprocess.run(["git", "-C", repo, "worktree", "list", "--porcelain"], capture_output=True, text=True)
-        heads = sorted({"HEAD"} | {line[5:] for line in listing.stdout.splitlines() if line.startswith("HEAD ")})
+        if listing.returncode:
+            errors.append(f"{repo}: git worktree list failed: {clip(listing.stderr)}")
+        heads = sorted({line[5:] for line in listing.stdout.splitlines()
+                        if line.startswith("HEAD ") and line[5:].strip("0")})
+        if not heads and not listing.returncode:
+            continue
         result = subprocess.run(
-            ["git", "-C", repo, "log", "--date=short", "--format=%x1e%h%x09%ad%x09%s%x09%B", *heads],
+            ["git", "-C", repo, "log", "--date=short", "--format=%x1e%h%x09%ad%x09%s%x09%B", *(heads or ["HEAD"]), "--"],
             capture_output=True, text=True,
         )
         if result.returncode:
@@ -969,7 +1093,7 @@ def hook_denials(tags):
         for ts, kind, text in s.events:
             match = HOOK_ERROR.match(text) if kind == "result-error" and ts and ts >= since else None
             if match and match.group(1) in counts and not s.copied(ts):
-                counts[match.group(1)][s.id[:8]] += 1
+                counts[match.group(1)][f"{s.harness}:{s.id}"] += 1
     return counts
 
 
@@ -980,7 +1104,7 @@ GH_TRANSIENT = re.compile(
 )
 
 
-def gh_json(endpoint, *fields):
+def gh_pages(endpoint, *fields):
     args = ["gh", "api", "-X", "GET", "--paginate", "--slurp", endpoint] + [f for field in fields for f in ("-f", field)]
     for attempt in range(3):
         result = subprocess.run(args, capture_output=True, text=True)
@@ -1005,16 +1129,26 @@ def gh_json(endpoint, *fields):
         else:
             gh_gaps.append(f"gh api {endpoint}: {problem}")
             break
-    return [item for page in pages for item in (page.get("items", []) if isinstance(page, dict) else page)]
+    return pages
+
+
+def search_prs(query, first, last):
+    pages = gh_pages("search/issues", f"q=is:pr {query} updated:{first}..{last}", "per_page=100")
+    urls = {item["pull_request"]["url"] for page in pages for item in page.get("items", [])}
+    total = max((page.get("total_count", 0) for page in pages), default=0)
+    if total > len(urls):
+        dates = {item["updated_at"][:10] for page in pages for item in page.get("items", []) if item.get("updated_at")}
+        if total > 1000 and first < last and dates and all(str(first) <= day <= str(last) for day in dates):
+            middle = first + (last - first) // 2
+            urls.update(search_prs(query, first, middle))
+            urls.update(search_prs(query, middle + dt.timedelta(days=1), last))
+        if total > len(urls):
+            gh_gaps.append(f"search/issues {query} {first}..{last}: received {len(urls)} of {total} PRs")
+    return urls
 
 
 def review_comments(since, until, repos):
-    """Rows of (pr, time, author, where, excerpt) for other people's comments and review summaries on PRs the user took part in
-    under a GitHub owner that a remote of `repos` points at.
-
-    `where` is the file of an inline comment, `review` for a review summary, or `conversation`.
-    Returns a skip reason instead when gh is missing or signed out.
-    """
+    """Return PR evidence under the repositories' GitHub owners or a skip reason."""
     if not shutil.which("gh"):
         return "gh not found"
     me = subprocess.run(["gh", "api", "user", "--jq", ".login"], capture_output=True, text=True)
@@ -1025,8 +1159,9 @@ def review_comments(since, until, repos):
         return "gh api user failed"
     me = me.stdout.strip()
     # `updated` is the PR's latest update, so a PR updated after the window can still hold comments inside it:
-    # search with only the lower bound, as a UTC date, and apply both bounds to each comment.
-    window = f"updated:>={since.astimezone(dt.timezone.utc).date()}"
+    # search through today in UTC and apply both bounds to each comment.
+    first = since.astimezone(dt.timezone.utc).date()
+    today = dt.datetime.now(dt.timezone.utc).date()
     # Match owners, not repos: a session in a since-deleted worktree resolves to no repo, but its owner's other repos still do.
     # Ceiling: an ssh host alias for github.com isn't matched; resolve it with `ssh -G` if one turns up.
     owners = set()
@@ -1035,18 +1170,21 @@ def review_comments(since, until, repos):
         owners.update(m.lower() for m in re.findall(r"github\.com(?::\d+)?[:/]([\w.-]+)/", remotes))
     prs = set()
     # `involves` covers author, assignee, mentions, and commenter, but not a review without comments.
+    if not owners or first > today:
+        return []
     for role in ("involves", "reviewed-by"):
-        for item in gh_json("search/issues", f"q=is:pr {role}:{me} {window}", "per_page=100"):
-            pr = item["pull_request"]["url"].split("/repos/", 1)[1]
+        for url in search_prs(f"{role}:{me}", first, today):
+            pr = url.split("/repos/", 1)[1]
             if pr.split("/", 1)[0].lower() in owners:
                 prs.add(pr)
 
     def fetch(pr):
-        return pr, (
-            [(c.get("path", ""), c) for c in gh_json(f"repos/{pr}/comments", "per_page=100")]
-            + [("review", c) for c in gh_json(f"repos/{pr}/reviews", "per_page=100")]
-            + [("conversation", c) for c in gh_json(f"repos/{pr.replace('/pulls/', '/issues/')}/comments", "per_page=100")]
-        )
+        comments = []
+        for where, endpoint in (("", f"{pr}/comments"), ("review", f"{pr}/reviews"),
+                                ("conversation", pr.replace("/pulls/", "/issues/") + "/comments")):
+            for page in gh_pages(f"repos/{endpoint}", "per_page=100"):
+                comments.extend((where or c.get("path", ""), c) for c in page)
+        return pr, comments
 
     rows = []
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
@@ -1058,7 +1196,8 @@ def review_comments(since, until, repos):
                 # Replies are discussion of a finding, not new findings; a pending review has no time yet.
                 if not body or c.get("in_reply_to_id") or author == me or not ts or ts < since or (until and ts >= until):
                     continue
-                rows.append((pr.replace("/pulls/", "#"), local(ts), author, where, clip(body, 300)))
+                bot = (c.get("user") or {}).get("type") == "Bot" or author.endswith("[bot]")
+                rows.append((pr.replace("/pulls/", "#"), local(ts), author, where, str(c.get("id", "")), body, bot))
     return rows
 
 
@@ -1171,7 +1310,7 @@ def routines():
                 "disabled" if plist.get("Disabled") else "enabled",
                 plist_schedule(plist),
                 tilde(os.path.realpath(path)),
-                clip(" ".join(str(a) for a in args), 180),
+                clip(str(args[0]), 180) if args else "",
             ))
     return rows
 
@@ -1202,7 +1341,9 @@ def mark_t3_retro_children(sessions):
     for s in sessions:
         ids = set()
         seen_first_user = False
-        for _, kind, text in s.events:
+        for ts, kind, text in s.events:
+            if s.copied(ts):
+                continue
             if kind in ("user", "brief") and not seen_first_user:
                 stripped = text.lstrip()
                 if stripped.startswith(SKIP_USER):
@@ -1253,26 +1394,26 @@ def run_report(args):
     found, sessions = collect_sessions(since, until)
 
     counts = collections.Counter(s.harness for s in sessions)
-    print("# harnesses read: " + (", ".join(f"{h} ({counts[h]} sessions)" for h in found) or "none"))
-    print("\n## sessions\nharness\tsession\tstart\tcwd\tsubagents\tturns\ttokens\tretro\tfirst prompt")
+    emit("# harnesses read: " + (", ".join(f"{h} ({counts[h]} sessions)" for h in found) or "none"))
+    emit("\n## sessions\nharness\tsession\tstart\tcwd\tsubagents\tturns\ttokens\tretro\tfirst prompt")
     for s in sessions:
         user_turns = [t for _, k, t in s.events if k == "user" and not t.lstrip().startswith(SKIP_USER)]
         first = user_turns[0] if user_turns else ""
         total_tokens = sum(n for _, n in s.tokens)
-        print(
+        emit(
             f"{s.harness}\t{s.id}\t{local(s.start)}\t{s.cwd}\t{s.subagents}\t{len(user_turns)}\t"
             f"{total_tokens or ''}\t{'yes' if s.retro else ''}\t{clip(first, 120)}"
         )
 
-    print("\n## signals (retro sessions skipped)\nsession\ttime\tkind\texcerpt")
+    emit("\n## signals (retro sessions skipped)\nsession\ttime\tkind\texcerpt")
     for s in sessions:
         # Ceiling: this also drops other work done in a retro session. Skipping only the retro's own turns would fix it.
         if s.retro:
             continue
         for ts, kind, text in signals(s):
-            print(f"{s.id[:8]}\t{local(ts)}\t{kind}\t{clip(text)}")
+            emit(f"{s.harness}:{s.id}\t{local(ts)}\t{kind}\t{clip(text)}")
 
-    print("\n## repeated across sessions (heuristic)\nsessions\tkey\texamples")
+    emit("\n## repeated across sessions (heuristic)\nsessions\tkey\texamples")
     seen = collections.defaultdict(set)
     for s in sessions:
         if s.retro:
@@ -1282,41 +1423,42 @@ def run_report(args):
                 seen[key].add((s.harness, s.id))
     for key, ids in sorted(seen.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         if len(ids) >= 2:
-            print(f"{len(ids)}\t{key}\t{', '.join(sorted(i[:8] for _, i in ids)[:5])}")
+            emit(f"{len(ids)}\t{key}\t{', '.join(sorted(h + ':' + i for h, i in ids)[:5])}")
 
     repos = {r for r in (git_root(s.cwd) for s in sessions) if r}
     repos.update(git_root(os.path.expanduser(r)) or os.path.realpath(os.path.expanduser(r)) for r in args.repo)
     rows = review_comments(since, until, repos)
     if isinstance(rows, str):
-        print(f"\n## PR comments skipped: {rows}")
+        emit(f"\n## PR comments skipped: {rows}")
     else:
         gap = " INCOMPLETE, some GitHub reads failed" if gh_gaps else ""
-        print(f"\n## PR comments and reviews on PRs you took part in under these owners (repeats folded){gap}\npr\ttime\tauthor\twhere\texcerpt")
-        # Bots post the same status text on every PR; print it once with a count of the other PRs.
+        emit(f"\n## PR comments and reviews (repeated bot messages folded){gap}\nprs\ttime\tauthor\twhere\tids\texcerpt")
         groups = collections.defaultdict(list)
-        for row in rows:
-            groups[row[2:]].append(row)
-        for group in groups.values():
-            pr, *rest = group[0]
-            print("\t".join([pr + (f" (+{len(group) - 1} more)" if len(group) > 1 else "")] + rest))
+        for pr, stamp, author, where, cid, body, bot in rows:
+            identity = None if bot else (pr, cid)
+            groups[author, where, body, identity].append((pr, stamp, cid))
+        for (author, where, body, _), group in groups.items():
+            references = ", ".join(dict.fromkeys(pr for pr, _, _ in group))
+            ids = ", ".join(cid for _, _, cid in group)
+            emit("\t".join([references, group[0][1], author, where, ids, clip(body, 300)]))
 
-    print("\n## routines\nsource\tname\tstatus\tschedule\ttarget\tdetail")
+    emit("\n## routines\nsource\tname\tstatus\tschedule\ttarget\tdetail")
     for row in routines():
-        print("\t".join(row))
+        emit("\t".join(row))
 
-    print("\n## memories\nharness\tmodified\tsessions\tpath\tdescription")
+    emit("\n## memories\nharness\tmodified\tsessions\tpath\tdescription")
     for row in memories():
-        print("\t".join(row))
+        emit("\t".join(row))
 
     trailers = remove_when(repos)
-    print("\n## Remove-When trailers\nrepo\tcommit\tdate\tsubject\tcondition")
+    emit("\n## Remove-When trailers\nrepo\tcommit\tdate\tsubject\tcondition")
     for row in trailers:
-        print("\t".join(row))
+        emit("\t".join(row))
 
     tags = sorted({tag for row in trailers for tag in HOOK_TAG.findall(row[-1])})
-    print(f"\n## hook tags in trailers: denied calls in the last {HOOK_DAYS} days\ntag\tdenials\tsessions")
+    emit(f"\n## hook tags in trailers: denied calls in the last {HOOK_DAYS} days\ntag\tdenials\tsessions")
     for tag, sessions_by_id in hook_denials(tags).items():
-        print(f"{tag}\t{sum(sessions_by_id.values())}\t{', '.join(sorted(sessions_by_id))}")
+        emit(f"{tag}\t{sum(sessions_by_id.values())}\t{', '.join(sorted(sessions_by_id))}")
 
 
 def print_context(events, hits, around, pattern):
@@ -1331,16 +1473,16 @@ def print_context(events, hits, around, pattern):
             emitted = True
             ts, kind, text = events[j]
             excerpt = clip_match(text, pattern, 600) if j in hit_set else clip(text, 600)
-            print(f"{'>' if j in hit_set else ' '} {local(ts)}\t{kind}\t{excerpt}")
+            emit(f"{'>' if j in hit_set else ' '} {local(ts)}\t{kind}\t{excerpt}")
         if emitted:
-            print("--")
+            emit("--")
 
 
 def run_context(args):
     try:
         pattern = re.compile(args.context[1], re.I)
     except re.error as exc:
-        sys.exit(f"invalid regex: {exc}")
+        sys.exit(redact(f"invalid regex: {exc}"))
     prefix = args.context[0]
     around = max(0, 3 if args.around is None else args.around)
     index = codex_index() if os.path.isdir(CODEX) else {}
@@ -1365,7 +1507,7 @@ def run_context(args):
         if root_id and (root_id.startswith(prefix) or prefix in os.path.basename(path)):
             groups[(harness, root_id)].add(path)
     if not groups:
-        sys.exit(f"no session matches {prefix}")
+        sys.exit(redact(f"no session matches {prefix}"))
     for harness, root_id in sorted(groups):
         events = []
         for path in sorted(groups[(harness, root_id)]):
@@ -1374,20 +1516,22 @@ def run_context(args):
             events.extend(session.events)
         events.sort(key=lambda e: e[0] or dt.datetime.max.replace(tzinfo=dt.timezone.utc))
         hits = [i for i, e in enumerate(events) if pattern.search(e[2])]
-        print_context(events, hits, around, pattern)
+        if hits:
+            emit(f"== {harness} {root_id} ==")
+            print_context(events, hits, around, pattern)
 
 
 def run_grep(args):
     try:
         pattern = re.compile(args.grep, re.I)
     except re.error as exc:
-        sys.exit(f"invalid regex: {exc}")
+        sys.exit(redact(f"invalid regex: {exc}"))
     since = local_midnight(args.since) if args.since else None
     until = local_midnight(args.until, days=1) if args.until else None
     around = max(0, 0 if args.around is None else args.around)
     _, sessions = collect_sessions(since, until)
     if around == 0:
-        print("harness\tsession\ttime\tkind\texcerpt")
+        emit("harness\tsession\ttime\tkind\texcerpt")
     for s in sessions:
         if s.retro and not args.include_retro:
             continue
@@ -1398,9 +1542,9 @@ def run_grep(args):
         if around == 0:
             for i in hits:
                 ts, kind, text = events[i]
-                print(f"{s.harness}\t{s.id[:8]}\t{local(ts)}\t{kind}\t{clip_match(text, pattern, 600)}")
+                emit(f"{s.harness}\t{s.id}\t{local(ts)}\t{kind}\t{clip_match(text, pattern, 600)}")
         else:
-            print(f"== {s.harness} {s.id[:8]} ==")
+            emit(f"== {s.harness} {s.id} ==")
             print_context(events, hits, around, pattern)
 
 
@@ -1425,9 +1569,9 @@ def main():
     else:
         parser.error("pass --since, --context, or --grep")
     for gap in gh_gaps:
-        print(f"warning: {gap}", file=sys.stderr)
-    for error in errors:
-        print(f"error: {error}", file=sys.stderr)
+        emit(f"warning: {gap}", file=sys.stderr)
+    for error in dict.fromkeys(errors):
+        emit(f"error: {error}", file=sys.stderr)
     sys.exit(2 if errors else 0)
 
 
