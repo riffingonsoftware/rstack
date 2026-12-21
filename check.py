@@ -54,9 +54,9 @@ require(plugin["name"] == "rstack" and isinstance(plugin["skills"], list)
         and sorted(plugin["skills"]) == sorted(entries),
         f"Set {manifest} name to rstack and list each skill once: {sorted(entries)}")
 
-explicit = {"loose-ends", "model-refresh", "walk-questions"}
+explicit = {"catch-up", "loose-ends", "model-refresh", "walk-questions"}
 forks = {
-    "agent-retro": "Matt Pocock", "write-for-agents": "Matt Pocock", "deslop": "Cursor",
+    "agent-retro": "Matt Pocock", "write-for-agents": "Matt Pocock", "deslop": "Cursor", "catch-up": "Theo Browne",
     "create-verification-skill": "Lauren Tan", "maintain-verification-skill": "Lauren Tan",
     "no-comments": "Lauren Tan", "open-pr": "Lauren Tan", "review": "Lauren Tan", "unslop": "Lauren Tan",
 }

@@ -5,6 +5,7 @@ Load [STACK.md](STACK.md) globally. Install [skills/](skills/) together, includi
 ## Credits
 
 - `agent-retro` is inspired by and includes portions of Matt Pocock's [`retro` skill](https://github.com/mattpocock/skills/tree/49dd158d1076134a641b33efb035946536778336/skills/engineering/retro), © 2026 Matt Pocock.
+- `catch-up` is inspired by and includes portions of tstack's [`catch-up` skill](https://github.com/t3dotgg/tstack/tree/b4260d887cf22bd26617cdf86847138577d46414/skills/catch-up), © 2026 Theo Browne.
 - `create-verification-skill` is adapted from pstack's [`create-verification-skill` skill](https://github.com/cursor/plugins/tree/c49b37a2c0e7bede60a71ad7322e3f12c337a3da/pstack/skills/create-verification-skill), © 2026 Lauren Tan.
 - `deslop` comes from the [`deslop` skill](https://github.com/cursor/plugins/tree/99559f2f52047978602ef365589275831e76af07/cursor-team-kit/skills/deslop) in Cursor's cursor-team-kit, © 2026 Cursor.
 - `maintain-verification-skill` is adapted from pstack's [`maintain-verification-skill` skill](https://github.com/cursor/plugins/tree/6714489fa233263f00e419f6cfc4759b07c81056/pstack/skills/maintain-verification-skill), © 2026 Lauren Tan.
