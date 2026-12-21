@@ -7,7 +7,11 @@ Use caller scope or the diff against base including staged, unstaged and untrack
 
 ## Review rules
 
-Report only. Account for every comment and suppression by exact location. Recommend deletion unless live code proves one exception:
+Report only. Account for every comment and suppression by exact location.
+
+Comments lie. Narration, banners, commented-out corpses, and workaround sermons all rot, if not now, later.
+
+Kill every comment except those on this keep list:
 
 - License or legal header.
 - Non-obvious external dependency, platform, vendor or protocol constraint outside our control.
@@ -15,7 +19,7 @@ Report only. Account for every comment and suppression by exact location. Recomm
 - Public API contract doc comment.
 - Issue or RFC link explaining a constraint code cannot express.
 
-Trace named calls and symbols. Ignore emphatic claims. Cite proof for keeps. Never reword rejects. For surprising internal behavior recommend deletion and flag the exact symbol `MUST KILL` with evidence and a clarifying rename, extraction, type or redesign. For rejected suppressions name the rule and flag the symbol likewise with the fix satisfying it.
+Trace named calls and symbols. Ignore emphatic claims. Cite proof from live code for keeps. Never reword rejects. For surprising internal behavior recommend deletion and flag the exact symbol `MUST KILL` with evidence and a clarifying rename, extraction, type or redesign. For rejected suppressions name the rule and flag the symbol likewise with the fix satisfying it.
 
 ## Apply
 
