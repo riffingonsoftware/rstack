@@ -22,7 +22,7 @@ Reproduce bugs first when practical. Use the cheapest real path and check side e
 
 Investigate even intermittent and pre-existing failures. Fix in scope or report. Never weaken checks to pass. Before repairing flaky or unrelated failures establish what they protect. Rule out defects before deletion and propose deleting others' failures for approval.
 
-Use `prune-tests` on affected code for behavior or test changes. Discard scratch checks unless they meet its keep criteria. Promote qualifying checks instead of duplicating them. Prefer deterministic public interfaces. Mock only system boundaries. Show regressions fail without the fix. Honor required tests.
+Use `prune-tests` on affected code for behavior or test changes. Discard scratch checks unless they meet its keep criteria. Promote qualifying checks instead of duplicating them. Prefer deterministic integration, contract, golden, property, fuzz or differential tests through public interfaces over per-branch unit tests. Mock only system boundaries. Show regressions fail without the fix. Honor required tests.
 
 ## Review
 
