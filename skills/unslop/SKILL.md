@@ -9,7 +9,7 @@ For review only quote each tell with stable pattern number and fix. Stop without
 5. Name sources or drop vague claims.
 7. Replace AI vocabulary: additionally, belt and suspenders, crucial, delve, enduring, enhance, fostering, garner, genuinely (intensifier), heavy lifting (figurative), Interestingly (opener), interplay, intricate, landscape (abstract), load bearing, Notably (opener), pivotal, quietly (praise), showcase, tapestry (abstract), testament, underscore, vibrant.
 8. Replace serves as, stands as, boasts and features with is or has.
-9. State points directly. Cut contrasts, self-answered questions and teasers.
+9. State points directly. Cut contrast frames such as "it's not X, it's Y", self-answered questions and teasers.
 10. Avoid forced threes.
 11. Repeat one name per thing.
 12. Reserve "from X to Y" for real scales.
@@ -24,7 +24,7 @@ For review only quote each tell with stable pattern number and fix. Stop without
 22. Drop praise and agreement openers.
 23. Cut filler and announcements.
 24. Hedge once at most with "may".
-25. Cut context-only openings, recaps, predictions and one-line closers.
+25. Cut context-only openings, one-line closers and closings that restate the opening or predict the future.
 26. Replace abstract metaphors: substrate, wedge, vector, locus, vantage, nexus, primitive (noun), harness, surface, bedrock, scaffolding, modality, paradigm, gold-plating, ratchet, evacuate (moving code), endgame, north star, flywheel. Keep technical terms.
 27. Give mechanisms, reasons and numbers. Cut claims lacking concrete instructions or facts.
 28. Split hard sentences, vary length and join fragments split for effect.
