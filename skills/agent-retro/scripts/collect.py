@@ -266,6 +266,7 @@ class Session:
         self.events = []  # (ts, kind, text)
         self.commands = []  # (ts, shell command)
         self.tokens = []  # (ts, token count)
+        self.hooks = []  # (ts, kind, hook, detail); apart from events, since a hook problem isn't session activity
         self.retro = False
         self.subagents = 0
         self.is_subagent = False
@@ -305,11 +306,17 @@ def load_claude(path):
             if ts and record.get("forkedFrom"):
                 session.copied_until = max(ts, session.copied_until or ts)
             attachment = record.get("attachment")
-            if isinstance(attachment, dict) and attachment.get("type") == "hook_additional_context":
+            attached = attachment.get("type") if isinstance(attachment, dict) else None
+            if attached == "hook_additional_context":
                 # Claude Code replaces oversized hook context with a short preview and a path to the full text.
                 for text in attachment.get("content") or []:
                     if text.startswith("<persisted-output>"):
-                        session.add(ts, "truncated-context", f"{attachment.get('hookName')} hook: {text}")
+                        session.hooks.append((ts, "truncated-context", str(attachment.get("hookEvent")), text))
+            elif attached == "hook_non_blocking_error":
+                # The hook crashed and Claude Code carried on without it, so a guard checked nothing.
+                output = text_of(attachment.get("stderr")).strip() or text_of(attachment.get("stdout")).strip()
+                session.hooks.append((ts, "hook-error", f"{attachment.get('hookEvent')} {attachment.get('command')}",
+                                      output or f"exit {attachment.get('exitCode')}"))
             if kind not in ("user", "assistant"):
                 unrecognized_messages += "message" in record
                 continue
@@ -813,6 +820,7 @@ def fold(sessions, index):
         root.events.extend(s.events)
         root.commands.extend(s.commands)
         root.tokens.extend(s.tokens)
+        root.hooks.extend(s.hooks)
         root.retro = root.retro or s.retro
         if s.start and (root.start is None or s.start < root.start):
             root.start = s.start
@@ -831,7 +839,7 @@ def signals(session):
                 yield ts, "paste", text
             elif CORRECTION.search(text):
                 yield ts, "correction?", text
-        elif kind in ("image", "interrupt", "truncated-context"):
+        elif kind in ("image", "interrupt"):
             yield ts, kind, text
         elif kind == "result-error":
             if DENIED.search(text):
@@ -855,7 +863,7 @@ def signals(session):
                 yield ts, "repeated-call", text
     last = None
     for idx, event in enumerate(session.events):
-        if event[1] not in ("meta", "truncated-context") and event[0] is not None:
+        if event[1] != "meta" and event[0] is not None:
             key = (event[0], idx)
             if last is None or key > last[0]:
                 last = (key, event)
@@ -863,6 +871,15 @@ def signals(session):
         ts, kind, text = last[1]
         if kind in ("interrupt", "result-error") or (kind == "user" and text.startswith("[Request interrupted")):
             yield ts, "abandoned", text
+
+
+def hook_signals(session):
+    # A broken hook fails on every call, so report each once with its count.
+    groups = {}
+    for ts, kind, hook, detail in sorted(session.hooks, key=lambda h: h[0]):
+        groups.setdefault((kind, hook), []).append((ts, detail))
+    for (kind, hook), found in groups.items():
+        yield found[0][0], kind, f"{len(found)}x {hook}: {found[0][1]}"
 
 
 def split_commands(command):
@@ -1235,9 +1252,9 @@ def local(ts):
 
 
 def one_shot(session):
-    """One prompt, at most one tool call, and no signal but a guessed correction or truncated context, such as a title generator."""
+    """One prompt, at most one tool call, and no signal but a guessed correction, such as a title generator."""
     kinds = collections.Counter(k for _, k, _ in session.events)
-    return kinds["user"] <= 1 and kinds["call"] <= 1 and all(k in ("correction?", "truncated-context") for _, k, _ in signals(session))
+    return kinds["user"] <= 1 and kinds["call"] <= 1 and all(k == "correction?" for _, k, _ in signals(session))
 
 
 def parse_toml_fields(text):
@@ -1387,6 +1404,7 @@ def collect_sessions(since, until):
         s.events = [e for e in s.events if inside(e[0]) and not s.copied(e[0])]
         s.commands = [c for c in s.commands if inside(c[0]) and not s.copied(c[0])]
         s.tokens = [t for t in s.tokens if inside(t[0]) and not s.copied(t[0])]
+        s.hooks = [h for h in s.hooks if inside(h[0]) and not s.copied(h[0])]
         s.start = min((e[0] for e in s.events if e[0]), default=None)
     sessions = [s for s in sessions if s.events]
     fallback = since or dt.datetime.max.replace(tzinfo=dt.timezone.utc)
@@ -1416,7 +1434,7 @@ def run_report(args):
         # Ceiling: this also drops other work done in a retro session. Skipping only the retro's own turns would fix it.
         if s.retro:
             continue
-        for ts, kind, text in signals(s):
+        for ts, kind, text in (*signals(s), *hook_signals(s)):
             emit(f"{s.harness}:{s.id}\t{local(ts)}\t{kind}\t{clip(text)}")
 
     emit("\n## repeated across sessions (heuristic)\nsessions\tkey\texamples")

@@ -23,7 +23,7 @@ class Collector(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
-        self.env = dict(HOME=str(self.home), TMPDIR=str(self.home), PYTHON=sys.executable,
+        self.env = dict(HOME=str(self.home), TMPDIR=str(self.home), TZ="UTC", PYTHON=sys.executable,
                         PATH=str(self.home) + os.pathsep + os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1")
         self.gh = self.home / "gh"
         self.gh.write_text("#!/bin/sh\necho 'HTTP 401' >&2; exit 1\n")
@@ -119,6 +119,28 @@ class Collector(unittest.TestCase):
         self.assertNotIn("wrong self", result)
         self.assertNotIn("wrong wrapped", result)
         self.assertIn("wrong fork", result)
+
+    def test_hook_problems_stay_out_of_session_activity(self):
+        def hook(minute, tool="Bash", command="guard", **fields):
+            return dict(timestamp=f"2021-01-01T01:{minute:02d}:00Z", type="attachment",
+                        attachment=dict(type="hook_non_blocking_error", hookEvent="PreToolUse",
+                                        hookName=f"PreToolUse:{tool}", command=command, stderr="", stdout="",
+                                        exitCode=7), **fields)
+        preview = dict(type="hook_additional_context", hookEvent="SessionStart", content=["<persisted-output> cut"])
+        self.log("root", [dict(timestamp="2021-01-01T01:01:00Z", type="attachment", attachment=preview),
+                          user("task", 10), user("two", 11), hook(30), hook(31, "Edit"),
+                          hook(32, command="jq '{a: 1}'"), hook(33, command="jq '{a: 2}'")])
+        self.log("agent-1", [user("brief", 20), hook(21)], ".claude/projects/test/root/subagents")
+        self.log("idle", [hook(40)])
+        self.log("fork", [user("old", 1, forkedFrom={"sessionId": "root"}), hook(2, forkedFrom={"sessionId": "root"}),
+                          user("new", 50), user("two", 51)])
+        report = self.collect(*SINCE)
+        self.assertRegex(report, r"claude-code:root\t[^\t]*:21\thook-error\t3x PreToolUse guard: exit 7\n")
+        self.assertEqual(report.count("\t1x PreToolUse jq"), 2)
+        self.assertIn("\ttruncated-context\t1x SessionStart: <persisted-output> cut", report)
+        self.assertRegex(report, r"claude-code\troot\t[^\t]*:10\t")
+        self.assertNotIn("claude-code\tidle\t", report)
+        self.assertNotIn("claude-code:fork", report)
 
     def test_malformed_nested_messages(self):
         self.log("broken", [user([None]), user("task"),
