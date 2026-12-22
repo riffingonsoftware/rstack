@@ -301,13 +301,19 @@ def load_claude(path):
         with record_errors(path, index_line, line):
             record = decode_record(line)
             kind = record.get("type")
+            ts = record.get("timestamp")
+            if ts and record.get("forkedFrom"):
+                session.copied_until = max(ts, session.copied_until or ts)
+            attachment = record.get("attachment")
+            if isinstance(attachment, dict) and attachment.get("type") == "hook_additional_context":
+                # Claude Code replaces oversized hook context with a short preview and a path to the full text.
+                for text in attachment.get("content") or []:
+                    if text.startswith("<persisted-output>"):
+                        session.add(ts, "truncated-context", f"{attachment.get('hookName')} hook: {text}")
             if kind not in ("user", "assistant"):
                 unrecognized_messages += "message" in record
                 continue
             recognized += 1
-            ts = record.get("timestamp")
-            if ts and record.get("forkedFrom"):
-                session.copied_until = max(ts, session.copied_until or ts)
             session.cwd = session.cwd or record.get("cwd", "")
             message = record.get("message") or {}
             content = message.get("content")
@@ -825,7 +831,7 @@ def signals(session):
                 yield ts, "paste", text
             elif CORRECTION.search(text):
                 yield ts, "correction?", text
-        elif kind in ("image", "interrupt"):
+        elif kind in ("image", "interrupt", "truncated-context"):
             yield ts, kind, text
         elif kind == "result-error":
             if DENIED.search(text):
@@ -849,7 +855,7 @@ def signals(session):
                 yield ts, "repeated-call", text
     last = None
     for idx, event in enumerate(session.events):
-        if event[1] != "meta" and event[0] is not None:
+        if event[1] not in ("meta", "truncated-context") and event[0] is not None:
             key = (event[0], idx)
             if last is None or key > last[0]:
                 last = (key, event)
@@ -1229,9 +1235,9 @@ def local(ts):
 
 
 def one_shot(session):
-    """One prompt, at most one tool call, and no signal but a guessed correction, such as a title generator."""
+    """One prompt, at most one tool call, and no signal but a guessed correction or truncated context, such as a title generator."""
     kinds = collections.Counter(k for _, k, _ in session.events)
-    return kinds["user"] <= 1 and kinds["call"] <= 1 and all(k == "correction?" for _, k, _ in signals(session))
+    return kinds["user"] <= 1 and kinds["call"] <= 1 and all(k in ("correction?", "truncated-context") for _, k, _ in signals(session))
 
 
 def parse_toml_fields(text):
