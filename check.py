@@ -19,7 +19,7 @@ require(sys.flags.isolated and sys.flags.no_site and sys.version_info[:2] == (3,
         "Run uv run --no-project --no-cache --python 3.9 python -I -S check.py")
 parser = argparse.ArgumentParser(description="Lint rstack and optional recipient artifacts")
 parser.add_argument("--features", type=Path, help="new verification skill's features directory")
-parser.add_argument("--pr", type=Path, help="PR draft with title on the first line")
+parser.add_argument("--pr", type=Path, help="PR draft in open-pr's own format, not a repo template, with title on the first line")
 parser.add_argument("--proof", type=Path, help="check an evidence directory before a drive")
 args = parser.parse_args()
 if args.proof:
@@ -39,11 +39,12 @@ if args.features:
 if args.pr:
     draft = args.pr.read_text(encoding="utf-8")
     require(re.match(r"\w+\([^)\n]+\): \S", draft), f"{args.pr}: use type(scope): subject")
-    require(len(draft.splitlines()[1:]) < 40, f"{args.pr}: keep the body under 40 lines")
-    sections = re.findall(r"^## (.+)$", draft, re.M)
-    order = ["Why", "What changed", "Scope", "Tradeoffs", "Blast Radius", "Verification"]
-    require("Verification" in sections and sections == [s for s in order if s in sections],
-            f"{args.pr}: follow open-pr section order and include Verification")
+    body = draft.partition("\n")[2]
+    require(len(body.split()) <= 150, f"{args.pr}: keep the body within 150 words")
+    prose = re.sub(r"^ {0,3}(`{3,}|~{3,})[^`\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\Z)", "code", body, flags=re.M | re.S)
+    parts = [part.strip() for part in re.split(r"^( {0,3}#{1,6}[ \t].*)$", prose, flags=re.M)]
+    require(len(parts) == 3 and all(parts) and parts[1] == "## Verification",
+            f"{args.pr}: open without a heading and end with a filled-in Verification as the only one")
 
 stack = root / "STACK.md"
 require(stack.is_file() and stack.read_text(encoding="utf-8").strip(), "Restore STACK.md for host installers")

@@ -9,14 +9,11 @@ Plan small ordered commits that land independently. Amend only the just-made uns
 
 Run `deslop` on commits that missed it and `no-comments` on the full PR diff before review. Verify and obtain required independent review. Repeat affected checks and review after cleanup changes code. Use `ship` for commits and pushes.
 
-Write a short imperative `type(scope): subject` title with required keys and useful symbols. Keep the body under 40 lines. Use these H2s in order, omitting empty sections except Verification:
+Write a short imperative `type(scope): subject` title with required keys and useful symbols. Write the body for a reviewer who has the diff. Aim for 100 words, stay within 150 and use `## Verification` as the only heading.
 
-1. Why. Goal and concrete failure if any.
-2. What changed. How it works.
-3. Scope. Likely misunderstandings.
-4. Tradeoffs. Relevant rejected alternatives.
-5. Blast Radius. What could break and for whom.
-6. Verification. Actual checks, realism, results and gaps.
+1. Open with what was wrong or missing, with a concrete failure if any, and what this changes.
+2. Add only what the diff can't show, such as what could break, what must ship first, what is left out on purpose or a rejected alternative the reviewer would ask about. Omit any that don't apply.
+3. End with `## Verification`. State what you ran, the result and what is untested. Omit test names and routine lint and CI checks.
 
 Apply `unslop` to both. Attach visuals that prove claims.
 
