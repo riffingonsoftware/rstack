@@ -4,7 +4,7 @@ description: Create a project-local `verify-<app>` skill and feature map that dr
 ---
 
 1. Inspect code, scripts and docs. Identify the primary and other user interfaces, launch command, ports, environment, seed, auth, controls, observable proof and whether runs can coexist. Ask only for missing facts. Fix or report broken setup first. Mark temporary substitutes for missing assets and remove them in cleanup.
-2. Use existing harnesses first, otherwise browser or CDP, isolated PTY or tmux, or HTTP as appropriate. Under the repo's local skills root (default `.agents/skills/`) write `verify-<app>/SKILL.md` with matching YAML name and description naming app, interface and trigger. Supply real commands and stable handles throughout:
+2. Use existing harnesses first, otherwise browser or CDP, isolated PTY or tmux, or HTTP as appropriate. Under the repo's local skills root (default `.agents/skills/`) write `verify-<app>/SKILL.md` with matching YAML name and description naming app, interface and trigger. Claude Code only loads project skills from `.claude/skills/`, so if the root is elsewhere commit a relative symlink there to the skill folder. Supply real commands and stable handles throughout:
    - Launch from empty isolated data with migrations, seed, usable readiness and teardown. Separate ports and data or refuse concurrent drives. Build short-lived CLIs and TUIs once and drive each in its own PTY or tmux session.
    - Doctor with one read-only check of process, build or commit, owned port and valid auth or data source.
    - Drive by accessible name, role, data attribute, route or CLI flag. Avoid CSS, coordinates and tab order.
