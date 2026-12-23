@@ -28,7 +28,7 @@ Use `prune-tests` on affected code for behavior or test changes. Discard scratch
 
 The main session owns scope, integration, verification, decisions and commits. Delegate useful independent work with goal, scope and required evidence. Isolate concurrent writers in worktrees. Verify results yourself. Check the brief before retrying rejected work.
 
-Inspect the intended diff before committing. Require independent review for substantive changes and any behavior, security, permission or data handling change. Otherwise direct inspection and relevant checks suffice for trivial low-risk edits.
+Require independent review for substantive changes and any behavior, security, permission or data handling change. Otherwise direct inspection and relevant checks suffice for trivial low-risk edits.
 
 Use fresh non-implementers with `review`, no implementation conversation. Follow machine configuration, defaulting to one reviewer via the current provider. Prefer another included model family, otherwise a fresh same-model session. Report unavailable reviewers.
 
@@ -36,4 +36,4 @@ Give each the original task, constraints, same revision and neutral evidence. Sp
 
 ## Delivery
 
-Use `ship` for commits and pushes. Commit requests include pushing verified work unless explicitly local. Report unpushed commits and why. Start PRs with `open-pr`. The owner follows through merge readiness or reports a blocker. Resume `babysit-pr` on each pushed PR fix.
+Use `ship` for commits and pushes. Commit requests include pushing verified work unless explicitly local. Start PRs with `open-pr`. Resume `babysit-pr` on each pushed PR fix.
