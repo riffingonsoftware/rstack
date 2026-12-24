@@ -89,12 +89,78 @@ class Collector(unittest.TestCase):
                     self.assertIn(f"{host}.invalid; gh pr list", result)
 
     def test_masked_failure_excerpt(self):
+        fixture = 'user([dict(type="tool_result", content=prefix + " bash: gh: command not found")])'
+        pager = 'chezmoi: diff: exec: "cat": executable file not found in %PATH%'
         self.log("masked", [user("task")] + [
-            user([dict(type="tool_result", content=prefix + " bash: gh: command not found")])
+            user([dict(type="tool_result", content=[dict(text=prefix + " bash: gh: command not found"), dict(text="done")])])
             for prefix in ("a" * 400, "Authorization: Bearer CANARY\n")])
+        outputs = (
+            fixture + '\nself.assertIn("bash: gh: command not found", report)',
+            r'self.assertEqual(actual, "bash: gh: command not found\n")',
+            'self.assertIn("zsh: command not found: gh", report)',
+            'self.assertIn("(127, \'\', \'bash: gh: command not found\')", report)',
+            'self.assertEqual(actual, {"text": "bash: gh: command not found"})',
+            "expected = " + json.dumps(dict(exit_code=0, output=pager)),
+            json.dumps(dict(expected=dict(text=pager))),
+            "claude-code:x\t2021-01-01 01:00\tmasked-error\tbash: gh: command not found",
+            "Bash: " + json.dumps(dict(output="codex:x\t2021-01-01 01:00\tmasked-error\tbash: gh: command not found")),
+            fixture + "\n" + "a" * 400 + "\nactual failure: bash: gh: command not found",
+            [dict(text=fixture + "\n" + "a" * 400 + "\n" + pager), dict(text="done")],
+            [dict(text=json.dumps(dict(exit_code=0, output=pager), indent=2)), dict(text="done")],
+            str((127, "", "bash: missing: command not found")),
+        )
+        self.log("tools", [dict(type="response_item", timestamp="2021-01-01T00:00:00Z",
+                                payload=dict(type="custom_tool_call_output", output=text))
+                           for text in outputs], ".codex/sessions")
         report = self.collect(*SINCE)
-        self.assertEqual(report.count("bash: gh: command not found"), 2)
+        self.assertEqual(report.count("\tmasked-error\t"), 6)
+        self.assertIn("actual failure: bash: gh: command not found", report)
+        self.assertIn("bash: missing: command not found", report)
+        self.assertEqual(report.count("executable file not found in %PATH%"), 2)
+        self.assertEqual(report.count("bash: gh: command not found"), 3)
         self.assertNotIn("CANARY", report)
+
+    def test_t3_assignments(self):
+        def history(thread):
+            return user(f"[Historical user; user_message; thread={thread}; run=r; item=i]\nwrong, run agent-retro")
+
+        def handoff(thread, linked="", minute=0):
+            return user(f'[T3 Code: the agent in T3 thread "{thread}"{linked} sent this message, not the user.]\nwrong task', minute)
+
+        def command(cmd):
+            return dict(user([dict(type="tool_use", name="Bash", input=dict(command=cmd))]), type="assistant")
+
+        schedule = '[T3 Code: scheduled task "scheduled-task:a" sent this prompt, not the user typing in this chat.]'
+        self.log("parent", [history("root"), user(schedule + "\nwrong time"), user("actually keep this"), command("gh pr list")])
+        self.log("child", [history("middle"), handoff("root"), command("gh pr list"), command("gh issue list")])
+        self.log("leaf", [handoff("middle", ' on linked environment "remote"'), command("gh issue list"), command("gh pr list")])
+        self.log("other", [user("new request"), handoff("root"), command("gh pr list")])
+        self.log("earlier", [history("weekly"), user("new task"), user("wrong file")])
+        self.log("before", [handoff("weekly", minute=1), user("wrong before", 2)])
+        self.log("retro", [history("weekly"), user(schedule + "\nrun agent-retro", 3), user("wrong self", 4)])
+        self.log("helper", [handoff("weekly", minute=5), user("wrong helper", 6)])
+        self.log("later", [history("weekly"), user("next task", 7)])
+        self.log("after", [handoff("weekly", minute=8), user("wrong after", 9)])
+        for minute in (10, 20):
+            self.log(f"job{minute}", [history("daily"), user(schedule, minute), command("gh run list"), command("gh run list")])
+            self.log(f"part{minute}", [history(f"worker{minute}"), handoff("daily", minute=minute + 1),
+                                       user("continue"), command("gh run list")])
+        tools = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
+        self.log("resumed", [history("worker10"), user(tools + "\ncontinue", 22), user("ok"), command("gh run list")])
+        self.log("followup", [handoff("worker10", minute=23), user("ok"), command("gh run list")])
+        report = self.collect(*SINCE)
+        self.assertEqual(report.count("\tt3:daily@job10\n"), 4)
+        self.assertEqual(report.count("\tcorrection?\t"), 4)
+        self.assertIn("\tcorrection?\twrong after", report)
+        self.assertIn("\tcorrection?\twrong before", report)
+        self.assertIn("\tcorrection?\twrong file", report)
+        self.assertIn("\t1\t\t\tactually keep this\t", report)
+        self.assertEqual(report.count("\tt3:root@parent\n"), 3)
+        self.assertIn("2\tgh pr list\t", report)
+        self.assertIn("2\tgh run list\t", report)
+        self.assertNotIn("\tgh issue list\t", report)
+        self.assertIn("\thistory\t", self.collect("--grep", "Historical user"))
+        self.assertIn("\tautomation\t", self.collect("--context", "leaf", "wrong task"))
 
     def test_command_after_credential(self):
         for suffix in "ab":

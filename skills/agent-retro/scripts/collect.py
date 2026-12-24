@@ -11,7 +11,8 @@ and skips the rest. Prints tab-separated sections: harnesses, sessions,
 signals, repeated commands, PR comments, routines, memories, Remove-When trailers, and
 denials of the hook tags those trailers name.
 PR comments need an authenticated gh and are skipped without one. Subagent sessions are
-folded into the session that started them; sessions that ran agent-retro, or a skill
+folded into the session that started them. Linked T3 sessions share an assignment
+for recurrence counts but keep their own IDs for --context. Sessions that ran agent-retro, or a skill
 named like it (see RETRO_SKILL), are listed but their signals are skipped; one-shot sessions (see one_shot) are dropped. Exits 2 when a log line can't be parsed.
 
 Supported: Claude Code (~/.claude/projects), Codex (~/.codex/sessions), Cursor (~/.cursor/projects).
@@ -54,9 +55,12 @@ AUTH = re.compile(
     r"(token|session|credentials?) (has |have )?expired|expired (token|session|credentials?)|re-?authenticate)\b",
     re.I,
 )
-# Failures a pipe or `;` hid behind exit 0, such as `cmd 2>&1 | tail`; only the shell's, aws's and gh's own wording.
+# Failures hidden behind exit 0. Check shell line endings to avoid quoted source examples.
 MASKED = re.compile(
-    r"\b(?:ba|z)?sh: (?:line \d+: )?[\w./+-]+: command not found|(?:zsh|\(eval\)):(?:\d+:)? command not found: \S+|"
+    r"(?:\b(?:ba|z)?sh: (?:line \d+: )?[\w./+-]+: command not found|"
+    r'exec: "cat": executable file not found in %PATH%|'
+    r"\(127, '', '[^'\n]*: command not found'\)|"
+    r"""(?:zsh|\(eval\)):(?:\d+:)? command not found: [^\s"']+)$|"""
     r"aws: \[ERROR\]: An error occurred \(\w+\)|\(HTTP 40[13]\)"
 )
 DENIED = re.compile(r"doesn'?t want to proceed|rejected by user|permission denied by|denied by (the )?user|blocked by hook|not approved", re.I)
@@ -71,7 +75,14 @@ RETRO_PROMPT = re.compile(
     rf"[\s:`\"']+(?:[\w.~:/\\-]+[/\\])?{RETRO_SKILL}[/\\]SKILL\.md\b",
     re.I,
 )
-T3_FROM_THREAD = re.compile(r'\[T3 Code: the agent in T3 thread "([^"]+)" sent this message, not the user\.\]')
+T3_ID = r"[\w:.%~-]+"
+T3_HISTORY = re.compile(rf"\[Historical user; user_message; thread=({T3_ID});")
+T3_FROM_THREAD = re.compile(
+    rf'\[T3 Code: the agent in T3 thread "({T3_ID})"(?: on linked environment "[^"\n]+")?'
+    r' sent this message, not the user\.\]'
+)
+T3_SCHEDULE = re.compile(r'\[T3 Code: scheduled task "[^"\n]+" sent this prompt, not the user typing in this chat\.\]')
+T3_TOOLS = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
 T3_SELF_TOOLS = ("orchestrator_capabilities", "t3_thread_search")
 BROWSER = re.compile(r"preview_|browser|playwright|chrome|puppeteer", re.I)
 SKIP_USER = (
@@ -241,25 +252,26 @@ def record_errors(path, number, line="\n"):
 
 def retro_prompt(text, meta=False):
     text = text.lstrip()
-    if meta or text.startswith(SKIP_USER):
+    if meta or text.startswith(SKIP_USER) or T3_HISTORY.match(text):
         command = re.match(r"(?:<command-message>.*?</command-message>\s*)?(<command-name>[^<]+)", text, re.S)
         return command and RETRO_PROMPT.match(command.group(1))
     return RETRO_PROMPT.search(text)
 
 
-def text_of(content):
+def text_of(content, separator=" "):
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(text_of(block.get("text", block.get("content", ""))) if isinstance(block, dict) else str(block) for block in content)
+        return separator.join(text_of(block, separator) if isinstance(block, dict) else str(block) for block in content)
     if isinstance(content, dict):
-        return text_of(content.get("text", content.get("content", "")))
+        return text_of(content.get("text", content.get("content", "")), separator)
     return "" if content is None else str(content)
 
 
 class Session:
     def __init__(self, harness, sid, path):
         self.harness, self.id, self.path = harness, sid, path
+        self.assignment = None
         self.parent = None
         self.cwd = ""
         self.start = None
@@ -267,7 +279,7 @@ class Session:
         self.commands = []  # (ts, shell command)
         self.tokens = []  # (ts, token count)
         self.hooks = []  # (ts, kind, hook, detail); apart from events, since a hook problem isn't session activity
-        self.retro = False
+        self.retro_since = None
         self.subagents = 0
         self.is_subagent = False
         self.root_path = None
@@ -277,9 +289,20 @@ class Session:
         if not isinstance(text, str):
             raise ValueError("invalid event text")
         text.encode("utf-8")
+        if kind == "user":
+            stripped = text.lstrip()
+            if T3_HISTORY.match(stripped):
+                kind = "history"
+            elif T3_FROM_THREAD.match(stripped) or T3_SCHEDULE.match(stripped) or stripped.startswith(T3_TOOLS):
+                kind = "automation"
         self.events.append((ts, kind, text))
         if ts and (self.start is None or ts < self.start):
             self.start = ts
+
+    def mark_retro(self, ts):
+        ts = ts or dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+        if not self.retro_since or ts < self.retro_since:
+            self.retro_since = ts
 
     def copied(self, ts):
         return bool(ts and self.copied_until and ts <= self.copied_until)
@@ -333,13 +356,13 @@ def load_claude(path):
                     if btype == "text":
                         text = block.get("text", "")
                         if not record.get("forkedFrom") and retro_prompt(text, record.get("isMeta")):
-                            session.retro = True
+                            session.mark_retro(ts)
                         if not record.get("isMeta"):
                             session.add(ts, "user", text)
                     elif btype == "image":
                         session.add(ts, "image", "")
                     elif btype == "tool_result":
-                        result = text_of(block.get("content"))
+                        result = text_of(block.get("content"), "\n")
                         name = tool_names.get(block.get("tool_use_id"), "")
                         session.add(ts, "result-error" if block.get("is_error") else "result", f"{name}: {result}")
             else:
@@ -361,7 +384,7 @@ def load_claude(path):
                         name, data = block.get("name", ""), block.get("input") or {}
                         tool_names[block.get("id")] = name
                         if not record.get("forkedFrom") and name == "Skill" and re.fullmatch(RETRO_SKILL, str(data.get("skill"))):
-                            session.retro = True
+                            session.mark_retro(ts)
                         if name == "Bash" and isinstance(data.get("command"), str):
                             session.commands.append((ts, data["command"]))
                         session.add(ts, "call", f"{name} {json.dumps(data, ensure_ascii=False)}")
@@ -373,11 +396,16 @@ def load_claude(path):
     return session
 
 
+def exit_code(value):
+    code = value.get("exit_code")
+    if code is None and isinstance(value.get("metadata"), dict):
+        code = value["metadata"].get("exit_code")
+    return code
+
+
 def failures(value):
     if isinstance(value, dict):
-        code = value.get("exit_code")
-        if code is None and isinstance(value.get("metadata"), dict):
-            code = value["metadata"].get("exit_code")
+        code = exit_code(value)
         if isinstance(code, int) and code != 0:
             yield f"exit {code}", text_of(value.get("output", ""))
         if value.get("isError") is True:
@@ -403,7 +431,7 @@ def codex_result(output):
                 continue
             if piece == chunk.strip():
                 break
-    text = " ".join(chunks)
+    text = "\n".join(chunks)
     if failed:
         return "result-error", " | ".join(f"{label}: {body}" for label, body in failed)
     if re.search(r"Process exited with code [1-9]|^Script failed", text):
@@ -433,7 +461,7 @@ def load_codex(path):
                 recognized += 1
                 text = text_of(payload.get("content"))
                 if retro_prompt(text):
-                    session.retro = True
+                    session.mark_retro(ts)
                 session.add(ts, "user", text)
             elif rtype == "response_item" and ptype == "message" and payload.get("role") == "assistant":
                 recognized += 1
@@ -570,7 +598,7 @@ def cursor_tool_result(msg):
     res = msg.get("result") if isinstance(msg.get("result"), dict) else {}
     val = res.get("value")
     if name == "shell":
-        body = " ".join(
+        body = "\n".join(
             x for x in ((val.get("stdout") or "", val.get("stderr") or "") if isinstance(val, dict) else (text_of(val),)) if x
         )
         code = val.get("exitCode") if isinstance(val, dict) else None
@@ -701,7 +729,7 @@ def load_cursor(path):
                     msg_ts.astimezone()
                     ts = msg_ts
                 if retro:
-                    session.retro = True
+                    session.mark_retro(ts)
                 if body.lstrip().startswith(CURSOR_COMPACTION):
                     replayed = True
                     continue
@@ -799,7 +827,8 @@ def load_all(since):
 def mark_briefs(sessions):
     for s in sessions:
         if s.is_subagent:
-            s.events = [(ts, "brief" if kind == "user" else kind, text) for ts, kind, text in s.events]
+            s.events = [(ts, "brief" if kind in ("user", "automation", "history") else kind, text)
+                        for ts, kind, text in s.events]
 
 
 def fold(sessions, index):
@@ -821,10 +850,35 @@ def fold(sessions, index):
         root.commands.extend(s.commands)
         root.tokens.extend(s.tokens)
         root.hooks.extend(s.hooks)
-        root.retro = root.retro or s.retro
+        if s.retro_since:
+            root.mark_retro(s.retro_since)
         if s.start and (root.start is None or s.start < root.start):
             root.start = s.start
     return list(roots.values())
+
+
+def result_lines(text):
+    # Redact whole outputs before splitting so multiline credentials stay masked.
+    yield from redact(text).splitlines()
+    # Only decode complete command results. Source listings and arbitrary JSON can quote errors.
+    decoder = json.JSONDecoder()
+    line_end = re.compile(r"[ \t]*(?:\r?\n|$)")
+    end = 0
+    for start in re.finditer(r"^(?:(?:Bash|shell)?: )?[ \t]*(?=[{\[])", text, re.M):
+        if start.start() < end:
+            continue
+        try:
+            data, end = decoder.raw_decode(text, start.end())
+        except (ValueError, RecursionError):
+            continue
+        if not line_end.match(text, end):
+            continue
+        for item in data if isinstance(data, list) else [data]:
+            if not isinstance(item, dict) or exit_code(item) != 0:
+                continue
+            output = item.get("output")
+            if isinstance(output, str):
+                yield from redact(output.encode("utf-8", "replace").decode()).splitlines()
 
 
 def signals(session):
@@ -848,10 +902,16 @@ def signals(session):
                 yield ts, "auth", text
             else:
                 yield ts, "tool-error", text
-        elif kind == "result":
-            match = MASKED.search(text)
-            if match:
-                yield ts, "masked-error", clip_match(text, MASKED, 200)
+        elif kind == "result" and any(tag in text for tag in ("command not found", "%PATH%", "aws: [ERROR]", "(HTTP 40")):
+            for line in result_lines(text):
+                line = line.strip()
+                if not MASKED.search(line):
+                    continue
+                # Ignore collector output printed by a test or another retro.
+                if re.search(r"\b(?:claude-code|codex|cursor)[: ]\S+ \d{4}-\d\d-\d\d \d\d:\d\d [\w?-]+ ", line):
+                    continue
+                yield ts, "masked-error", clip_match(line, MASKED, 200)
+                break
         elif kind == "call":
             name = text.split(" ", 1)[0]
             if BROWSER.search(name):
@@ -1254,7 +1314,8 @@ def local(ts):
 def one_shot(session):
     """One prompt, at most one tool call, and no signal but a guessed correction, such as a title generator."""
     kinds = collections.Counter(k for _, k, _ in session.events)
-    return kinds["user"] <= 1 and kinds["call"] <= 1 and all(k == "correction?" for _, k, _ in signals(session))
+    prompts = kinds["user"] + kinds["automation"]
+    return prompts <= 1 and kinds["call"] <= 1 and all(k == "correction?" for _, k, _ in signals(session))
 
 
 def parse_toml_fields(text):
@@ -1355,38 +1416,63 @@ def t3_self_thread_ids(text):
         return ()
     if not isinstance(data, dict):
         return ()
-    return tuple(v for k in ("parentThreadId", "currentThreadId") for v in (data.get(k),) if isinstance(v, str) and v)
+    return tuple(v for k in ("parentThreadId", "currentThreadId") for v in (data.get(k),)
+                 if isinstance(v, str) and re.fullmatch(T3_ID, v))
 
 
-def mark_t3_retro_children(sessions):
-    own_threads = {}
-    parents = {}
+def group_t3_sessions(sessions):
+    runs = collections.defaultdict(list)
+    launches = collections.defaultdict(list)
+    links = []
     for s in sessions:
         ids = set()
-        seen_first_user = False
+        prompt = None
         for ts, kind, text in s.events:
             if s.copied(ts):
                 continue
-            if kind in ("user", "brief") and not seen_first_user:
-                stripped = text.lstrip()
-                if stripped.startswith(SKIP_USER):
-                    continue
-                seen_first_user = True
-                m = T3_FROM_THREAD.match(stripped)
-                if m:
-                    parents[id(s)] = m.group(1)
+            if kind == "history":
+                ids.add(T3_HISTORY.match(text.lstrip()).group(1))
+            elif prompt is None and kind in ("user", "automation") and not text.lstrip().startswith(SKIP_USER):
+                prompt = ts, text.lstrip()
             elif kind == "result":
                 ids.update(t3_self_thread_ids(text))
-        own_threads[id(s)] = ids
-    retro_threads = {tid for s in sessions if s.retro for tid in own_threads[id(s)]}
-    changed = True
-    while changed:
-        changed = False
-        for s in sessions:
-            if not s.retro and parents.get(id(s)) in retro_threads:
-                s.retro = True
-                retro_threads.update(own_threads[id(s)])
-                changed = True
+        # Conflicting IDs aren't enough evidence to link a thread to its children.
+        own = ids.pop() if len(ids) == 1 else None
+        started, first = prompt or (s.start, "")
+        match = T3_FROM_THREAD.match(first)
+        sender = match.group(1) if match else None
+        if own and first.startswith(T3_TOOLS) and not s.retro_since:
+            # A tools continuation stays under the thread's original handoff.
+            sender = own
+        elif own and started:
+            runs[own].append((started, sender, s.retro_since))
+            if T3_SCHEDULE.match(first):
+                launches[own].append((started, s.id))
+        links.append((s, own, sender, started))
+
+    # A T3 thread can span several provider sessions. Follow the run active at each handoff.
+    for s, own, thread, sent_at in links:
+        seen = set()
+        while thread and sent_at and thread not in seen:
+            seen.add(thread)
+            parent = max((run for run in runs[thread] if run[0] <= sent_at), key=lambda run: run[0], default=None)
+            if not parent:
+                break
+            started, sender, retro_since = parent
+            if retro_since and retro_since <= sent_at:
+                s.mark_retro(sent_at)
+            if not sender:
+                break
+            thread, sent_at = sender, started
+        else:
+            thread = None
+        root = thread or own
+        s.assignment = f"t3:{root}" if root else ""
+        # Each scheduled launch starts a new assignment, even in a reused thread.
+        if root in launches and sent_at:
+            launch = max((run for run in launches[root] if run[0] <= sent_at), default=None)
+            if launch:
+                s.assignment += f"@{launch[1]}"
 
 
 def collect_sessions(since, until):
@@ -1398,7 +1484,7 @@ def collect_sessions(since, until):
     found, sessions = load_all(since)
     mark_briefs(sessions)
     sessions = fold(sessions, codex_index() if "codex" in found else {})
-    mark_t3_retro_children(sessions)
+    group_t3_sessions(sessions)
     sessions = [s for s in sessions if not one_shot(s)]
     for s in sessions:
         s.events = [e for e in s.events if inside(e[0]) and not s.copied(e[0])]
@@ -1419,35 +1505,36 @@ def run_report(args):
 
     counts = collections.Counter(s.harness for s in sessions)
     emit("# harnesses read: " + (", ".join(f"{h} ({counts[h]} sessions)" for h in found) or "none"))
-    emit("\n## sessions\nharness\tsession\tstart\tcwd\tsubagents\tturns\ttokens\tretro\tfirst prompt")
+    emit("\n## sessions\nharness\tsession\tstart\tcwd\tsubagents\tturns\ttokens\tretro\tfirst prompt\tassignment")
     for s in sessions:
         user_turns = [t for _, k, t in s.events if k == "user" and not t.lstrip().startswith(SKIP_USER)]
         first = user_turns[0] if user_turns else ""
         total_tokens = sum(n for _, n in s.tokens)
         emit(
             f"{s.harness}\t{s.id}\t{local(s.start)}\t{s.cwd}\t{s.subagents}\t{len(user_turns)}\t"
-            f"{total_tokens or ''}\t{'yes' if s.retro else ''}\t{clip(first, 120)}"
+            f"{total_tokens or ''}\t{'yes' if s.retro_since else ''}\t{clip(first, 120)}\t{s.assignment}"
         )
 
     emit("\n## signals (retro sessions skipped)\nsession\ttime\tkind\texcerpt")
     for s in sessions:
         # Ceiling: this also drops other work done in a retro session. Skipping only the retro's own turns would fix it.
-        if s.retro:
+        if s.retro_since:
             continue
         for ts, kind, text in (*signals(s), *hook_signals(s)):
             emit(f"{s.harness}:{s.id}\t{local(ts)}\t{kind}\t{clip(text)}")
 
-    emit("\n## repeated across sessions (heuristic)\nsessions\tkey\texamples")
-    seen = collections.defaultdict(set)
+    emit("\n## repeated across assignments (heuristic)\nassignments\tkey\texamples")
+    seen = collections.defaultdict(dict)
     for s in sessions:
-        if s.retro:
+        if s.retro_since:
             continue
+        session_id = f"{s.harness}:{s.id}"
         for _, command in s.commands:
             for key in command_keys(command):
-                seen[key].add((s.harness, s.id))
+                seen[key].setdefault(s.assignment or session_id, session_id)
     for key, ids in sorted(seen.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         if len(ids) >= 2:
-            emit(f"{len(ids)}\t{key}\t{', '.join(sorted(h + ':' + i for h, i in ids)[:5])}")
+            emit(f"{len(ids)}\t{key}\t{', '.join(sorted(ids.values())[:5])}")
 
     repos = {r for r in (git_root(s.cwd) for s in sessions) if r}
     repos.update(git_root(os.path.expanduser(r)) or os.path.realpath(os.path.expanduser(r)) for r in args.repo)
@@ -1557,7 +1644,7 @@ def run_grep(args):
     if around == 0:
         emit("harness\tsession\ttime\tkind\texcerpt")
     for s in sessions:
-        if s.retro and not args.include_retro:
+        if s.retro_since and not args.include_retro:
             continue
         events = sorted(s.events, key=lambda e: e[0] or dt.datetime.max.replace(tzinfo=dt.timezone.utc))
         hits = [i for i, e in enumerate(events) if pattern.search(e[2])]
