@@ -58,6 +58,50 @@ class Snapshot(unittest.TestCase):
         (self.source / "local.cfg").write_text("private")
         self.assertFalse((self.create() / "local.cfg").exists())
 
+    def test_configured_link(self):
+        (self.source / ".git/info/exclude").write_text("/state\n/other\n")
+        (self.source / "state").mkdir()
+        cache = self.source / "state/cache"
+        cache.write_text("private")
+        (self.source / "other").write_text("private")
+        for path in ("state/cache", "state/missing", "file"):
+            self.git("config", "--local", "--add", "review.link", path)
+        result = self.snapshot("create", self.source)
+        repo = Path(result.stdout.splitlines()[0][6:])
+        self.assertEqual(result.stdout.splitlines()[2:], ["linked: state/cache"])
+        self.assertEqual((repo / "state/cache").read_text(), "private")
+        self.assertFalse((repo / "file").is_symlink())
+        self.assertFalse((repo / "other").exists())
+        self.snapshot("remove", repo)
+        self.assertEqual(cache.read_text(), "private")
+
+    def test_configured_link_blocked_by_change(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.source / "one").symlink_to(outside)
+        (self.source / "two").symlink_to(".git")
+        (self.source / "three").write_text("tracked")
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "block")
+        for name in ("one", "two", "three"):
+            (self.source / name).unlink()
+            (self.source / name / "sub").mkdir(parents=True)
+            (self.source / name / "sub/cache").touch()
+            self.git("config", "--local", "--add", "review.link", name + "/sub/cache")
+        result = self.snapshot("create", self.source, "--rev", "HEAD")
+        repo = Path(result.stdout.splitlines()[0][6:])
+        self.addCleanup(self.snapshot, "remove", repo)
+        self.assertNotIn("linked:", result.stdout)
+        self.assertEqual(os.listdir(outside), [])
+        self.assertFalse((repo / ".git/sub").exists())
+
+    def test_configured_link_outside_checkout(self):
+        (self.root / "shared").touch()
+        for path in ("../shared", str(self.root / "shared")):
+            self.git("config", "--local", "review.link", path)
+            result = self.snapshot("create", self.source, success=False)
+            self.assertIn("must be relative", result.stderr)
+
     def test_nested_worktree(self):
         self.git("worktree", "add", "-q", "--detach", "nested", "HEAD")
         nested = self.source / "nested"

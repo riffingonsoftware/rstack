@@ -8,8 +8,13 @@ Usage:
 create clones CHECKOUT with `git clone --shared` into a new temporary directory and
 checks out the change: HEAD plus the checkout's uncommitted and nonignored untracked files except nested repositories, REV,
 or the head of the PR at URL. In CHECKOUT it runs only `git rev-parse`, `git diff-index`,
-`git ls-files` and `mise trust --show`, which leave its index alone. It prints `repo:`, `head:` and, for a
-PR, `base:` lines.
+`git ls-files`, `git config --list` and `mise trust --show`, which leave its index alone. It prints
+`repo:`, `head:` and, for a PR, `base:` lines.
+
+Ignored files stay behind, except those named by `review.link` in CHECKOUT's local git config, which
+a change under review can't set. create links each one unless the change has something in its place,
+and prints a `linked:` line for it. Add one with `git config --local --add review.link PATH`, relative to
+the top of the checkout.
 
 mise doesn't carry a checkout's trust over to a clone. create trusts each folder in the
 snapshot that holds mise config when the checkout trusts the same folder and every file mise
@@ -195,6 +200,28 @@ def clear(path):
         delete(path)
 
 
+def link_configured(checkout, repo):
+    linked = []
+    for entry in git(checkout, "config", "--local", "-z", "--list").split("\0"):
+        key, _, path = entry.partition("\n")
+        if key != "review.link":
+            continue
+        if Path(path).anchor or ".." in Path(path).parts:
+            raise Failure(f"review.link {path}: must be relative to the checkout, without ..")
+        source = os.path.join(checkout, path)
+        if not os.path.isfile(source):
+            continue
+        target = os.path.join(repo, path)
+        # A link in the change could redirect this one, even into .git, and a file leaves no folder for it.
+        parents = [os.path.join(repo, parent) for parent in Path(path).parents]
+        if os.path.lexists(target) or any(is_link(parent) or os.path.isfile(parent) for parent in parents):
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.symlink(os.path.realpath(source), target)
+        linked.append(path)
+    return linked
+
+
 def copy_uncommitted(checkout, repo):
     changed = set(git(checkout, "diff-index", "-z", "--no-renames", "--name-only", "HEAD", "--").split("\0"))
     changed.discard("")
@@ -272,6 +299,8 @@ def create(args):
         git(repo, "checkout", "-q", "--detach", head)
         if not args.rev and not args.pr:
             copy_uncommitted(checkout, repo)
+        # Link before trust_mise, which trusts nothing when a mise file is a link.
+        linked = link_configured(checkout, repo)
         untrusted = trust_mise(checkout, repo, marker)
     except BaseException:
         try:
@@ -285,6 +314,8 @@ def create(args):
     print(f"head: {head}")
     if base:
         print(f"base: {base}")
+    for path in linked:
+        print(f"linked: {path}")
     for root in untrusted:
         print(f"untrusted: {root}")
 
