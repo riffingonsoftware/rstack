@@ -86,7 +86,7 @@ for name, path in entries.items():
                                               for line in credits.splitlines()),
                 f"{name}: restore upstream credit and MIT notice")
 
-for name, filename, actions in (("review", "snapshot.py", ("create", "remove")),
+for name, filename, actions in (("review", "snapshot.py", ("create", "compare", "remove")),
                                 ("agent-retro", "collect.py", ("--since",))):
     path = entries[name]
     command = f"uv run --no-project --no-cache scripts/{filename}"

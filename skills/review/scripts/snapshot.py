@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Make or delete a throwaway snapshot of a change for the review skill.
+"""Create, compare or remove snapshots for the review skill.
 
 Usage:
   snapshot.py create CHECKOUT [--rev REV | --pr URL]
+  snapshot.py compare FIRST SECOND
   snapshot.py remove PATH
 
 create clones CHECKOUT with `git clone --shared` into a new temporary directory and
@@ -25,12 +26,18 @@ it: the snapshot's mise config differs from the checkout's working tree, or the 
 doesn't trust that folder. Trusted config can still run files the change edits, such as an
 `env._.source` script or a `mise.lock` download.
 
+compare takes two printed repo paths. It checks HEAD and the PR base. For uncommitted
+work it also compares tracked and nonignored untracked paths, including permissions,
+file bytes and link targets. It exits nonzero on differences or errors.
+
 remove deletes a snapshot given its repo path or that path's parent, and refuses any
 directory that create didn't make. It first clears the trust and ignore marks create set.
 """
 import argparse
 import collections
+import filecmp
 import fnmatch
+import json
 import os
 import shutil
 import signal
@@ -222,10 +229,55 @@ def link_configured(checkout, repo):
     return linked
 
 
+def entry_mode(repo, name):
+    # The index can still list descendants of a directory replaced by a link.
+    try:
+        path = repo
+        for part in name.split("/"):
+            path = path / part
+            info = path.lstat()
+            mode = info.st_mode
+            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                mode = stat.S_IFLNK | stat.S_IMODE(mode)
+            if stat.S_ISLNK(mode):
+                return mode if path == repo / name else None
+        return mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def same_entry(left, right, name):
+    mode = entry_mode(left, name)
+    if mode != entry_mode(right, name):
+        return False
+    if mode is None:
+        return True
+    a, b = left / name, right / name
+    if stat.S_ISLNK(mode):
+        return os.readlink(a) == os.readlink(b)
+    if stat.S_ISREG(mode):
+        return filecmp.cmp(a, b, shallow=False)
+    if stat.S_ISDIR(mode):
+        return True
+    raise Failure(f"unsupported file type: {name!r}")
+
+
 def copy_uncommitted(checkout, repo):
     changed = set(git(checkout, "diff-index", "-z", "--no-renames", "--name-only", "HEAD", "--").split("\0"))
     changed.discard("")
-    entries = git(checkout, "ls-files", "-z", "-t", "-co", "--exclude-standard").split("\0")
+    entries = git(checkout, "ls-files", "-z", "-t", "-co", "--exclude-standard").split("\0")[:-1]
+    # Git can report clean files despite permission changes, filters or assume-unchanged.
+    source_root, target_root = Path(checkout), Path(repo)
+    paths = []
+    for entry in entries:
+        if entry[0] == "?":
+            continue
+        path = entry[2:]
+        paths.append(path)
+        if entry[0] == "S" and entry_mode(source_root, path) is None:
+            continue
+        if path not in changed and not same_entry(source_root, target_root, path):
+            changed.add(path)
     root = os.path.normcase(os.path.realpath(repo))
 
     def destination(path):
@@ -249,7 +301,7 @@ def copy_uncommitted(checkout, repo):
                 parent = os.path.dirname(parent)
 
     skipped = set()
-    for entry in filter(None, entries):
+    for entry in entries:
         path = entry[2:]
         if entry[0] != "?" and path not in changed:
             continue
@@ -266,15 +318,19 @@ def copy_uncommitted(checkout, repo):
         source = os.path.join(checkout, path)
         if not os.path.lexists(source) or (os.path.isdir(source) and not os.path.islink(source)):
             continue
+        if entry[0] == "?":
+            paths.append(path)
         target = destination(path)
         clear(target)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         if os.path.islink(source):
             os.symlink(os.readlink(source), target, target_is_directory=os.path.isdir(source))
+            shutil.copymode(source, target, follow_symlinks=False)
         else:
             shutil.copy2(source, target, follow_symlinks=False)
     for nested in sorted(skipped):
         print(f"unverified: skipped untracked files in nested repository {nested!r}", file=sys.stderr)
+    return paths
 
 
 def create(args):
@@ -297,8 +353,9 @@ def create(args):
             if fetched != head:
                 raise Failure(f"fetched head {fetched} is not the PR's headRefOid {head}")
         git(repo, "checkout", "-q", "--detach", head)
-        if not args.rev and not args.pr:
-            copy_uncommitted(checkout, repo)
+        # The clone has HEAD's index and can have different ignore rules from the checkout.
+        paths = None if args.rev or args.pr else copy_uncommitted(checkout, repo)
+        Path(tmp, "paths.json").write_text(json.dumps(paths), encoding="ascii")
         # Link before trust_mise, which trusts nothing when a mise file is a link.
         linked = link_configured(checkout, repo)
         untrusted = trust_mise(checkout, repo, marker)
@@ -320,8 +377,8 @@ def create(args):
         print(f"untrusted: {root}")
 
 
-def remove(args):
-    given = os.path.abspath(args.path)
+def snapshot_root(path):
+    given = os.path.abspath(path)
     if is_link(given):
         sys.exit(f"refusing {given}: it is a symlink")
     snapshot = os.path.dirname(given) if os.path.basename(given) == "repo" else given
@@ -335,6 +392,50 @@ def remove(args):
         sys.exit(f"refusing {snapshot}: it is not directly inside {temp}")
     if not os.path.basename(real).startswith(PREFIX):
         sys.exit(f"refusing {snapshot}: its name doesn't start with {PREFIX}")
+    return real
+
+
+def inventory(path):
+    repo = Path(snapshot_root(path)) / "repo"
+    if is_link(repo) or is_link(repo / ".git") or not (repo / ".git").is_dir():
+        raise Failure(f"expected a snapshot repository at {repo}")
+    head = commit(repo, "HEAD")
+    base = git(repo, "for-each-ref", "--format=%(objectname)", "refs/review/base").strip()
+    manifest = repo.parent / "paths.json"
+    if is_link(manifest) or not manifest.is_file():
+        raise Failure(f"expected a snapshot inventory at {manifest}")
+    paths = json.loads(manifest.read_text(encoding="ascii"))
+    if paths is None:
+        return repo, head, base, None
+    for name in paths:
+        path = Path(name)
+        if path.anchor or ".." in path.parts:
+            raise Failure(f"invalid snapshot path: {name!r}")
+    names = git(repo, "ls-files", "-z", "-co", "--exclude-standard").split("\0")[:-1]
+    return repo, head, base, set(paths).union(names)
+
+
+def compare(args):
+    left, head, base, before = inventory(args.first)
+    right, new_head, new_base, after = inventory(args.second)
+    different = False
+    for label, a, b in (("head", head, new_head), ("base", base, new_base)):
+        if a != b:
+            print(f"{label}: {a or 'absent'} -> {b or 'absent'}")
+            different = True
+    if (before is None) != (after is None):
+        raise Failure("cannot compare committed and uncommitted snapshots")
+    if before is not None:
+        for name in sorted(before | after):
+            if name not in before or name not in after or not same_entry(left, right, name):
+                print(f"changed: {name!r}")
+                different = True
+    if different:
+        sys.exit(1)
+
+
+def remove(args):
+    real = snapshot_root(args.path)
     release_mise(real)
     # Delete the marker last, so a failed remove can be rerun.
     clear(os.path.join(real, "repo"))
@@ -351,6 +452,10 @@ def main():
     source.add_argument("--rev", help="snapshot this commit instead of the uncommitted change")
     source.add_argument("--pr", metavar="URL", help="snapshot this PR's head and fetch its base")
     make.set_defaults(func=create)
+    diff = commands.add_parser("compare", help="report differences between two snapshots")
+    diff.add_argument("first")
+    diff.add_argument("second")
+    diff.set_defaults(func=compare)
     drop = commands.add_parser("remove", help="delete a snapshot")
     drop.add_argument("path", help="the repo path create printed, or its parent")
     drop.set_defaults(func=remove)

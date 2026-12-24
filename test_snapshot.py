@@ -36,11 +36,86 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(result.returncode == 0, success, result)
         return result
 
-    def create(self):
-        result = self.snapshot("create", self.source)
+    def create(self, *args):
+        result = self.snapshot("create", self.source, *args)
         repo = Path(result.stdout.splitlines()[0][6:])
         self.addCleanup(self.snapshot, "remove", repo)
         return repo
+
+    def test_compare_worktrees(self):
+        (self.source / "link").symlink_to("missing")
+        if os.chmod in os.supports_follow_symlinks:
+            os.chmod(self.source / "link", 0o755, follow_symlinks=False)
+        (self.source / "local.cfg").chmod(0o644)
+        (self.source / "old").touch()
+        (self.source / ".gitignore").write_text("output\n")
+        first = self.create()
+        (first / "output").write_text("ignored")
+        self.snapshot("compare", first, self.create())
+
+        if os.chmod in os.supports_follow_symlinks:
+            os.chmod(self.source / "link", 0o700, follow_symlinks=False)
+            result = self.snapshot("compare", first, self.create(), success=False)
+            self.assertEqual(result.stdout, "changed: 'link'\n")
+
+        self.git("update-index", "--assume-unchanged", "file")
+        (self.source / "file").write_bytes(b"change\0")
+        (self.source / "local.cfg").chmod(0o600)
+        self.git("add", "--refresh", "local.cfg")
+        (self.source / "old").rename(self.source / "new\nname")
+        (self.source / "link").unlink()
+        (self.source / "link").symlink_to("also-missing")
+        second = self.create()
+        result = self.snapshot("compare", first, second, success=False)
+        self.assertEqual(result.stdout.splitlines(), [
+            "changed: 'file'", "changed: 'link'", "changed: 'local.cfg'", r"changed: 'new\nname'", "changed: 'old'",
+        ])
+
+        (self.source / "file").unlink()
+        result = self.snapshot("compare", second, self.create(), success=False)
+        self.assertEqual(result.stdout, "changed: 'file'\n")
+
+    def test_compare_source_inventory(self):
+        (self.source / ".gitignore").write_text("ignored\n")
+        excludes = self.root / ".config/git/ignore"
+        excludes.parent.mkdir(parents=True)
+        excludes.write_text("scratch\n")
+        self.git("config", "--local", "core.excludesFile", os.devnull)
+        (self.source / "scratch").write_text("one")
+        (self.source / "ignored").write_text("one")
+        self.git("add", "-f", "ignored")
+        self.git("update-index", "--skip-worktree", "file", "local.cfg")
+        (self.source / "local.cfg").unlink()
+        first = self.create()
+        self.assertEqual((first / "local.cfg").read_text(), "tracked")
+        (self.source / "scratch").write_text("two")
+        (self.source / "ignored").write_text("two")
+        self.git("add", "-f", "ignored")
+        (self.source / "file").write_text("modified")
+        result = self.snapshot("compare", first, self.create(), success=False)
+        self.assertEqual(result.stdout.splitlines(), ["changed: 'file'", "changed: 'ignored'", "changed: 'scratch'"])
+
+    def test_compare_replaced_parent(self):
+        (self.source / "dir").mkdir()
+        self.git("mv", "file", "dir/file")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "nested")
+        first, second = self.create(), self.create()
+        (second / "dir/file").unlink()
+        (second / "dir").rmdir()
+        (second / "dir").symlink_to(self.source / "dir")
+        result = self.snapshot("compare", first, second, success=False)
+        self.assertIn("changed: 'dir/file'", result.stdout)
+
+    def test_compare_revisions(self):
+        first = self.create("--rev", "HEAD")
+        (first / "report.json").touch()
+        self.snapshot("compare", first, self.create("--rev", "HEAD"))
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "commit", "--allow-empty", "-qm", "same files")
+        second = self.create("--rev", "HEAD")
+        self.assertIn("head:", self.snapshot("compare", first, second, success=False).stdout)
+        self.git("-C", second, "update-ref", "refs/review/base", "HEAD^")
+        self.assertIn("base:", self.snapshot("compare", second, self.create("--rev", "HEAD"), success=False).stdout)
 
     def test_inherited_index(self):
         (self.source / "file").write_text("second")
