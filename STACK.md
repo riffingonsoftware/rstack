@@ -32,7 +32,7 @@ Require independent review for substantive changes and any behavior, security, p
 
 Before requesting final review, finish any planned verification that could change the implementation.
 
-Use fresh non-implementers with `review`, no implementation conversation. Follow machine configuration, defaulting to one reviewer via the current provider. Prefer another included model family, otherwise a fresh same-model session. Report unavailable reviewers.
+Use fresh non-implementers with `review`, no implementation conversation. Follow machine configuration, defaulting to one reviewer on the current model and provider. Report unavailable reviewers.
 
 Give each the original task, constraints, same revision and neutral evidence. Specify base or files for commits. Reviewers inspect directly and report only. Run multiple reviewers in parallel and keep findings separate until all return. Resolve disagreements against code. Repeat independent review after substantive fixes.
 
