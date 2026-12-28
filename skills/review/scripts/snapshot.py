@@ -283,7 +283,7 @@ def copy_uncommitted(checkout, repo):
     def destination(path):
         target = os.path.join(repo, path)
         parent = os.path.normcase(os.path.realpath(os.path.dirname(target)))
-        if os.path.commonpath([root, parent]) != root:
+        if not Path(parent).is_relative_to(root):
             raise Failure(f"{path}: its directory in the snapshot resolves outside it")
         return target
 
