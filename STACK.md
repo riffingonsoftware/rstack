@@ -24,6 +24,10 @@ Investigate even intermittent and pre-existing failures. Fix in scope or report.
 
 Use `prune-tests` on affected code for behavior or test changes. Discard scratch checks unless they meet its keep criteria. Promote qualifying checks instead of duplicating them. Prefer deterministic integration, contract, golden, property, fuzz or differential tests through public interfaces over per-branch unit tests. Mock only system boundaries. Show regressions fail without the fix. Honor required tests.
 
+## Models
+
+Use the current model and provider for all delegated work unless the user or machine configuration specifies otherwise. Report unavailable models. Never silently substitute.
+
 ## Review
 
 The main session owns scope, integration, verification, decisions and commits. Delegate useful independent work with goal, scope and required evidence. Isolate concurrent writers in worktrees. Verify results yourself. Check the brief before retrying rejected work.
@@ -32,7 +36,7 @@ Require independent review for substantive changes and any behavior, security, p
 
 Before requesting final review, finish any planned verification that could change the implementation.
 
-Use fresh non-implementers with `review`, no implementation conversation. Follow machine configuration, defaulting to one reviewer on the current model and provider. Report unavailable reviewers.
+Use fresh non-implementers with `review`, no implementation conversation. Default to one reviewer unless configured otherwise. Report unavailable reviewers.
 
 Give each the original task, constraints, same revision and neutral evidence. Specify base or files for commits. Reviewers inspect directly and report only. Run multiple reviewers in parallel and keep findings separate until all return. Resolve disagreements against code. Repeat independent review after substantive fixes.
 
