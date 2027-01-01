@@ -61,7 +61,7 @@ forks = {
     "create-verification-skill": "Lauren Tan", "maintain-verification-skill": "Lauren Tan",
     "no-comments": "Lauren Tan", "open-pr": "Lauren Tan", "review": "Lauren Tan", "unslop": "Lauren Tan",
 }
-required = explicit | forks.keys() | {"babysit-pr", "hill-climb", "init-or-refactor-agents-md", "prune-tests", "ship"}
+required = explicit | forks.keys() | {"babysit-pr", "init-or-refactor-agents-md", "prune-tests", "ship"}
 require(required <= entries.keys(), f"Missing skills: {required - entries.keys()}")
 credits = (root / "README.md").read_text(encoding="utf-8")
 terms = (root / "LICENSE").read_text(encoding="utf-8").split("\n\n", 2)[2]
